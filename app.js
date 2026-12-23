@@ -287,7 +287,7 @@ async function makeThumb(file) {
   const v = document.createElement('video'), url = URL.createObjectURL(file);
   try {
     v.muted = v.playsInline = true; v.preload = 'auto'; const seen = once(v, 'loadeddata', 6000); v.src = url; v.load();
-    prime(v); await seen; v.pause();
+    const primed = prime(v); await seen; await Promise.race([primed, wait(1500)]); v.pause();
     await seekTo(v, Math.min(0.2, v.duration / 2 || 0));
     const c = document.createElement('canvas'), s = 360 / Math.max(v.videoWidth, v.videoHeight);
     c.width = v.videoWidth * s; c.height = v.videoHeight * s;
@@ -305,17 +305,17 @@ async function seekTo(v, t) {
 }
 /** Frames per second, measured by playing a moment at quarter speed. */
 async function measureFps(v) {
-  if (!v.requestVideoFrameCallback) return 30;
+  if (!v.requestVideoFrameCallback) return 0;
   const back = v.currentTime, ts = [];
   v.playbackRate = 0.25; v.currentTime = Math.min(v.duration * 0.3, 1);
   let on = true;
   const f = (_, m) => { ts.push(m.mediaTime); if (on) v.requestVideoFrameCallback(f); };
   v.requestVideoFrameCallback(f);
-  try { await v.play(); } catch { return 30; }
+  try { await v.play(); } catch { return 0; }
   await wait(900); on = false; v.pause(); v.playbackRate = 1;
   const d = ts.slice(1).map((t, i) => t - ts[i]).filter(x => x > 0.002).sort((a, b) => a - b);
   await seekTo(v, back);
-  if (d.length < 4) return 30;
+  if (d.length < 4) return 0;
   const fps = 1 / d[1];                                // skipped frames only make gaps longer, so trust the shortest
   return [24, 25, 30, 50, 60, 100, 120, 240].reduce((a, b) => Math.abs(Math.log(a / fps)) < Math.abs(Math.log(b / fps)) ? a : b);
 }
@@ -364,11 +364,11 @@ async function player(rec, { onPaint, speeds = [1, 0.5, 0.25, 0.1], alive }) {
   const onSize = () => P.fit(); addEventListener('resize', onSize);
   leave = () => { dead = true; cancelAnimationFrame(raf); removeEventListener('resize', onSize); v.pause(); v.removeAttribute('src'); v.load(); URL.revokeObjectURL(url); };
   const ready = once(v, 'loadeddata', 8000);
-  v.src = url; v.load(); prime(v);
-  try { await ready; v.pause(); } catch { if (!v.videoWidth) { toast('This video format could not be opened.'); return P; } }
+  v.src = url; v.load(); const primed = prime(v);
+  try { await ready; await Promise.race([primed, wait(1500)]); v.pause(); } catch { if (!v.videoWidth) { toast('This video format could not be opened.'); return P; } }
   if (dead) return null;
   P.fit();
-  if (!rec.fps) { rec.fps = P.fps = await measureFps(v); if (dead) return null; put('videos', rec); }
+  if (!rec.fps) { const f = await measureFps(v); if (dead) return null; if (f) { rec.fps = P.fps = f; put('videos', rec); } }
   await P.toFrame(0);
   return P;
 }
