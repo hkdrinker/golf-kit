@@ -12,7 +12,7 @@ const num = (k, v) => v == null ? '' : v.toFixed(METRICS[k].dp);
 const yaml = o => `---\n${Object.entries(o).map(([k, v]) => `${k}: ${typeof v === 'string' && k !== 'date' && k !== 'tags' ? JSON.stringify(v) : v}`).join('\n')}\n---\n`;
 const table = (h, rows) => `| ${h.join(' | ')} |\n|${h.map(() => '---').join('|')}|\n${rows.map(r => `| ${r.map(cell).join(' | ')} |`).join('\n')}\n`;
 const head = k => METRICS[k].name + (METRICS[k].unit ? ` (${METRICS[k].unit})` : '');
-const foot = '\nRelated: [[Golf Improvement Plan]], [[Golf Log]]\n';
+const foot = '\nRelated: [[Golf Improvement Plan]]\n';
 const stamp = () => nice(new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10));
 
 /** A file name that no other record uses. Once given, a record keeps its name so a later save replaces the same note. */

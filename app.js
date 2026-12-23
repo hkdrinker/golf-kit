@@ -609,7 +609,7 @@ async function exportVideo(rec, P, curve, zero) {
 }
 
 /* ---------- vault: files go to the share sheet, and only when the button is tapped ---------- */
-const VAULT_FOLDER = 'My Drive > LifeOS > 6. Health > WY > Golf > App Sync';
+const VAULT_FOLDER = 'Your vault > Golf > App Sync';
 // What a record looked like when it was last saved, so later edits show up as new.
 const print = r => { const { vaultName, vaultPrint, vaultVideo, thumb, fps, ...rest } = r; return JSON.stringify(rest); };
 const records = () => [...S.sessions.map(r => ({ r, store: 'sessions', type: 'session' })), ...S.rounds.map(r => ({ r, store: 'rounds', type: 'round' })), ...S.videos.map(r => ({ r, store: 'videos', type: 'video' }))];
@@ -630,7 +630,7 @@ async function vaultScreen(_, alive) {
   <h2>1. Notes</h2>${todo.length ? `<p>${count(todo.length, 'note')} new or changed since the last save.</p>${todo.map(x => `<div class="item"><b>${esc(x.r.vaultName)}</b></div>`).join('')}<p style="margin-top:14px"><button class="go" id="notes">Save ${count(todo.length, 'note')} to vault</button></p>` : '<p>All notes are saved.</p>'}
   ${records().length > todo.length ? '<button class="txt" id="again">Save every note again</button>' : ''}
   <h2>2. Videos</h2>${vids.length ? `<p class="mute">Videos are large, so send them on Wi-Fi, one at a time.</p>${vids.map(v => `<div class="item row"><span class="grow"><b>${esc(v.vaultName)}</b><br><span class="mute">${mb(v) ? `${mb(v).toFixed(0)} MB` : 'No longer on this phone'}</span></span><button data-send="${v.id}"${mb(v) ? '' : ' disabled'}>Save</button></div>`).join('')}` : `<p>${S.videos.length ? 'All videos are saved.' : 'No videos yet.'}</p>`}
-  <div class="empty"><h3>Where to save</h3><p style="margin-top:6px">When the share list opens, choose <b>Save to Files</b>, then Google Drive, then this folder:</p><p><b>${esc(VAULT_FOLDER)}</b></p><p>Put videos in its <b>Videos</b> folder. If iPhone says a note already exists, choose Replace.</p></div>`;
+  <div class="empty"><h3>Where to save</h3><p style="margin-top:6px">When the share list opens, choose <b>Save to Files</b>, then Google Drive, then the App Sync folder inside your vault’s golf folder:</p><p><b>${esc(VAULT_FOLDER)}</b></p><p>Put videos in its <b>Videos</b> folder. If iPhone says a note already exists, choose Replace.</p></div>`;
   const send = async list => {
     const make = type => list.map(x => new File([text(x)], `${x.r.vaultName}.md`, { type }));
     const marks = list.map(x => print(x.r));
