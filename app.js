@@ -1,5 +1,6 @@
 import { METRICS, readPdf, stats, shotCount } from './trackman.js';
 import { DEFAULT_TARGETS, FIXES, CHECKS, analyse, buildPlan, fixFirst, kind, targetFor } from './coach.js';
+import { nameFor, sessionNote, roundNote, videoNote } from './vault.js';
 import { movingSpots, findFlight, buildCurve, drawTrace } from './tracer.js';
 
 /* ---------- helpers ---------- */
@@ -61,9 +62,9 @@ async function route() {
   const me = ++turn;
   leave?.(); leave = null;
   const [name, id] = (location.hash.slice(1) || 'plan').split('/');
-  const tab = { video: 'swings', trace: 'tracer', session: 'shots', manual: 'shots' }[name] || name;
+  const tab = { video: 'swings', trace: 'tracer', session: 'shots', manual: 'shots', vault: 'shots' }[name] || name;
   $('#nav').innerHTML = TABS.map(([k, n]) => `<a href="#${k}"${k === tab ? ' aria-current="page"' : ''}>${n}</a>`).join('');
-  const screens = { plan: planScreen, shots: shotsScreen, session: sessionScreen, manual: manualScreen, swings: () => libraryScreen('swing'), tracer: () => libraryScreen('shot'), video: videoScreen, trace: traceScreen, settings: settingsScreen };
+  const screens = { plan: planScreen, shots: shotsScreen, session: sessionScreen, manual: manualScreen, swings: () => libraryScreen('swing'), tracer: () => libraryScreen('shot'), video: videoScreen, trace: traceScreen, settings: settingsScreen, vault: vaultScreen };
   await (screens[name] || planScreen)(id, () => me === turn);
   if (me === turn) scrollTo(0, 0);
 }
@@ -160,7 +161,7 @@ function shotsScreen() {
   const names = [...new Map(S.sessions.flatMap(s => s.clubs.map(c => [c.club, c.name])))];
   if (!names.some(([k]) => k === view.club)) view.club = names[0]?.[0] || '';
   const last = S.sessions[0];
-  main.innerHTML = `<div class="stack"><label class="btn go">Import Trackman PDF<input type="file" id="pdf" accept="application/pdf,.pdf"></label><a class="btn" href="#manual" style="text-decoration:none">Type in averages</a></div>
+  main.innerHTML = `<div class="stack"><label class="btn go">Import Trackman PDF<input type="file" id="pdf" accept="application/pdf,.pdf"></label><a class="btn" href="#manual" style="text-decoration:none">Type in averages</a><a class="btn" href="#vault" style="text-decoration:none">Save to vault${unsaved().length ? `, ${unsaved().length} new` : ''}</a></div>
   ${last ? `<h2>${fd(last.date)}</h2>${clubTable(last)}
     <h2>Every shot over time</h2><div class="g2"><label>Club<select id="vc">${names.map(([k, n]) => `<option value="${esc(k)}"${k === view.club ? ' selected' : ''}>${esc(n)}</option>`).join('')}</select></label>
     <label>Number<select id="vm">${Object.entries(METRICS).map(([k, m]) => `<option value="${k}"${k === view.metric ? ' selected' : ''}>${m.name}</option>`).join('')}</select></label></div>
@@ -604,6 +605,47 @@ async function exportVideo(rec, P, curve, zero) {
   sheet.querySelector('#s').onclick = () => shareFile(file); sheet.querySelector('#c').onclick = () => sheet.remove();
 }
 
+/* ---------- vault: files go to the share sheet, and only when the button is tapped ---------- */
+const VAULT_FOLDER = 'My Drive > LifeOS > 6. Health > WY > Golf > App Sync';
+// What a record looked like when it was last saved, so later edits show up as new.
+const print = r => { const { vaultName, vaultPrint, vaultVideo, thumb, fps, ...rest } = r; return JSON.stringify(rest); };
+const records = () => [...S.sessions.map(r => ({ r, store: 'sessions', type: 'session' })), ...S.rounds.map(r => ({ r, store: 'rounds', type: 'round' })), ...S.videos.map(r => ({ r, store: 'videos', type: 'video' }))];
+const unsaved = () => records().filter(x => x.r.vaultPrint !== print(x.r));
+async function vaultScreen(_, alive) {
+  head('Save to vault', 'shots');
+  const todo = unsaved(), vids = S.videos.filter(v => !v.vaultVideo);
+  const taken = new Set(records().map(x => x.r.vaultName?.toLowerCase()).filter(Boolean));
+  for (const { r, type } of records()) if (!r.vaultName) { r.vaultName = nameFor(r, type, taken); taken.add(r.vaultName.toLowerCase()); }
+  const files = new Map();
+  for (const v of S.videos) { const f = await get('files', v.id); if (f) files.set(v.id, f); }
+  if (!alive()) return;
+  const ext = v => (files.get(v.id)?.name.match(/\.(mov|mp4|m4v|webm)$/i)?.[0] || '.mov').toLowerCase();
+  const text = ({ r, type }) => type === 'session' ? sessionNote(r, S.targets) : type === 'round' ? roundNote(r, ROUND) : videoNote(r, issuesNow(), r.vaultName + ext(r));
+  const count = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+  const mb = v => (files.get(v.id)?.blob.size || 0) / 1e6;
+  main.innerHTML = `<p>Nothing is sent until you tap a button here. You need internet for this step.</p>
+  <h2>1. Notes</h2>${todo.length ? `<p>${count(todo.length, 'note')} new or changed since the last save.</p>${todo.map(x => `<div class="item"><b>${esc(x.r.vaultName)}</b></div>`).join('')}<p style="margin-top:14px"><button class="go" id="notes">Save ${count(todo.length, 'note')} to vault</button></p>` : '<p>All notes are saved.</p>'}
+  ${records().length > todo.length ? '<button class="txt" id="again">Save every note again</button>' : ''}
+  <h2>2. Videos</h2>${vids.length ? `<p class="mute">Videos are large, so send them on Wi-Fi, one at a time.</p>${vids.map(v => `<div class="item row"><span class="grow"><b>${esc(v.vaultName)}</b><br><span class="mute">${mb(v) ? `${mb(v).toFixed(0)} MB` : 'No longer on this phone'}</span></span><button data-send="${v.id}"${mb(v) ? '' : ' disabled'}>Save</button></div>`).join('')}` : `<p>${S.videos.length ? 'All videos are saved.' : 'No videos yet.'}</p>`}
+  <div class="empty"><h3>Where to save</h3><p style="margin-top:6px">When the share list opens, choose <b>Save to Files</b>, then Google Drive, then this folder:</p><p><b>${esc(VAULT_FOLDER)}</b></p><p>Put videos in its <b>Videos</b> folder. If iPhone says a note already exists, choose Replace.</p></div>`;
+  const send = async list => {
+    const make = type => list.map(x => new File([text(x)], `${x.r.vaultName}.md`, { type }));
+    const marks = list.map(x => print(x.r));
+    const kind = ['text/markdown', 'text/plain'].find(t => navigator.canShare?.({ files: make(t) }));
+    if (kind) { try { await navigator.share({ files: make(kind) }); } catch (e) { if (e.name !== 'AbortError') toast('The share list could not open. Try again.'); return; } }
+    else for (const f of make('text/markdown')) { await shareFile(f); await wait(300); }
+    for (const [i, x] of list.entries()) { x.r.vaultPrint = marks[i]; await put(x.store, x.r); }
+    toast('Marked as saved. Check that the files are in Google Drive.'); if (alive()) route();
+  };
+  if ($('#notes')) $('#notes').onclick = () => send(todo);
+  if ($('#again')) $('#again').onclick = () => send(records());
+  main.querySelectorAll('[data-send]').forEach(b => b.onclick = async () => {
+    const v = S.videos.find(x => x.id === b.dataset.send), f = files.get(v.id);
+    if (!await shareFile(new File([f.blob], v.vaultName + ext(v), { type: f.blob.type || 'video/quicktime' }))) return;
+    v.vaultVideo = true; await put('videos', v); toast('Marked as saved. Large files can take a while to reach Google Drive.'); if (alive()) route();
+  });
+}
+
 /* ---------- settings ---------- */
 const TARGETS = [['ftp', 'Face to path, ± °'], ['pathMin', 'Club path from, °'], ['pathMax', 'Club path to, °'], ['sdWood', 'Carry spread, driver and woods, ± m'], ['sdIron', 'Carry spread, irons, ± m'], ['sdWedge', 'Carry spread, wedges, ± m']];
 async function offlineReady() { try { const reg = await navigator.serviceWorker?.getRegistration(); const ks = await caches.keys(); return !!reg?.active && ks.some(k => k.startsWith('golf-kit-')); } catch { return false; } }
@@ -613,9 +655,10 @@ async function settingsScreen(_, alive) {
   if (!alive()) return;
   main.innerHTML = `<div class="empty"><h3>${ok ? 'Ready to use without internet' : 'Not ready for offline use yet'}</h3><p style="margin-top:6px">${ok ? 'The whole app is saved on this phone. Test it once in Airplane Mode.' : 'Stay online and open the app again in a few seconds.'}</p></div>
   <h2>Storage</h2><p>${est ? `${(est.usage / 1e6).toLocaleString('en-GB', { maximumFractionDigits: 0 })} MB used, with room for about ${((est.quota - est.usage) / 1e9).toFixed(1)} GB. ` : ''}${kept ? 'iPhone has agreed to keep this data.' : 'iPhone may clear this data if the phone runs low on space.'} Keep your original videos in Photos.</p>
+  <h2>Vault</h2><p class="mute">Send your notes and videos to your Obsidian vault, only when you choose.</p><a class="btn go" href="#vault" style="text-decoration:none">Save to vault</a>
   <h2>Backup</h2><p class="mute">Saves sessions, rounds, notes and drawings to one file. Videos are not included: share those one at a time from their own page.</p><div class="row"><button class="go" id="bk">Save backup</button><label class="btn">Restore backup<input type="file" id="rs" accept="application/json,.json"></label></div>
   <h2>Targets</h2><form id="t" class="stack">${TARGETS.map(([k, n]) => `<label>${n}<input name="${k}" value="${S.targets[k]}" inputmode="text"></label>`).join('')}<div class="row"><button class="go">Save targets</button></div></form>
-  <h2>Privacy</h2><p>Your videos and shot data stay on this phone. The app never sends them anywhere.</p>`;
+  <h2>Privacy</h2><p>Your videos and shot data stay on this phone. They leave it only when you tap Share or Save to vault yourself.</p>`;
   $('#bk').onclick = async () => {
     const data = { app: 'golf-kit', version: 1, sessions: await all('sessions'), videos: await all('videos'), rounds: await all('rounds'), kv: await all('kv') };
     if (await shareFile(new File([JSON.stringify(data)], `golf-kit-backup-${today()}.json`, { type: 'application/json' }))) toast('Backup file made.');

@@ -6,6 +6,7 @@ A golf practice app for iPhone that works without internet. Everything stays on 
 - **Shots:** imports Trackman PDF reports, or typed averages
 - **Swings:** video library with slow motion, frame steps, drawing and a guided swing check
 - **Tracer:** finds the ball in a tripod video and draws its flight
+- **Save to vault:** makes Obsidian notes and hands them to the iPhone share list, only when you tap the button
 
 ## Install on iPhone
 1. Open the app address in Safari.
