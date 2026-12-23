@@ -1,0 +1,645 @@
+import { METRICS, readPdf, stats, shotCount } from './trackman.js';
+import { DEFAULT_TARGETS, FIXES, CHECKS, analyse, buildPlan, fixFirst, kind, targetFor } from './coach.js';
+import { movingSpots, findFlight, buildCurve, drawTrace } from './tracer.js';
+
+/* ---------- helpers ---------- */
+const $ = s => document.querySelector(s);
+const main = $('#main');
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const p2 = n => String(n).padStart(2, '0');
+const isoDay = d => `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
+const today = () => isoDay(new Date());
+const MON = 'Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split(' ');
+const fd = s => { const [y, m, d] = String(s).split('-'); return MON[m - 1] ? `${d}-${MON[m - 1]}-${y.slice(2)}` : 'No date'; };
+const fmt = (k, v) => v == null ? '–' : k === 'spin' ? Math.round(v).toLocaleString('en-GB') : v.toFixed(METRICS[k]?.dp ?? 1);
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+const wait = ms => new Promise(r => setTimeout(r, ms));
+const CLUBS = ['Driver', '3W', '5W', '5H', '5i', '6i', '7i', '8i', '9i', 'PW', '56W', '60W'];
+const options = (list, v) => list.map(o => `<option${o === v ? ' selected' : ''}>${esc(o)}</option>`).join('');
+let toastT;
+function toast(t) { const e = $('#toast'); e.textContent = t; e.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => e.hidden = true, 3200); }
+/** Two taps to delete, so nothing disappears by accident. */
+function confirmTap(btn, label) {
+  if (btn.dataset.sure) return true;
+  const old = btn.textContent; btn.dataset.sure = 1; btn.textContent = label;
+  setTimeout(() => { delete btn.dataset.sure; btn.textContent = old; }, 4000);
+  return false;
+}
+
+/* ---------- storage on this phone ---------- */
+let dbp;
+const open = () => dbp ??= new Promise((ok, no) => {
+  const r = indexedDB.open('golf-kit', 1);
+  r.onupgradeneeded = () => { for (const s of ['sessions', 'videos', 'files', 'rounds', 'kv']) r.result.createObjectStore(s, { keyPath: 'id' }); };
+  r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error);
+});
+async function tx(stores, mode, fn) {
+  const t = (await open()).transaction(stores, mode);
+  const q = fn(t);
+  return new Promise((ok, no) => { t.oncomplete = () => ok(q?.result); t.onerror = t.onabort = () => no(t.error || new Error('Storage failed')); });
+}
+const all = s => tx([s], 'readonly', t => t.objectStore(s).getAll());
+const get = (s, id) => tx([s], 'readonly', t => t.objectStore(s).get(id));
+const put = (s, v) => tx([s], 'readwrite', t => t.objectStore(s).put(v));
+const del = (stores, id) => tx(stores, 'readwrite', t => { stores.forEach(s => t.objectStore(s).delete(id)); });
+
+const S = { sessions: [], videos: [], rounds: [], targets: { ...DEFAULT_TARGETS }, plan: { type: 'sim', focus: '' } };
+async function load() {
+  [S.sessions, S.videos, S.rounds] = await Promise.all([all('sessions'), all('videos'), all('rounds')]);
+  const byDate = (a, b) => (b.date + b.id).localeCompare(a.date + a.id);
+  S.sessions.sort(byDate); S.videos.sort(byDate); S.rounds.sort(byDate);
+  Object.assign(S.targets, (await get('kv', 'targets'))?.v);
+  Object.assign(S.plan, (await get('kv', 'plan'))?.v);
+}
+const issuesNow = () => analyse(S.sessions[0], S.targets);
+const hasDriver = () => S.sessions.some(s => s.clubs.some(c => kind(c.club) === 'driver'));
+
+/* ---------- screens ---------- */
+const TABS = [['plan', 'Plan'], ['shots', 'Shots'], ['swings', 'Swings'], ['tracer', 'Tracer']];
+let leave = null, turn = 0;
+async function route() {
+  const me = ++turn;
+  leave?.(); leave = null;
+  const [name, id] = (location.hash.slice(1) || 'plan').split('/');
+  const tab = { video: 'swings', trace: 'tracer', session: 'shots', manual: 'shots' }[name] || name;
+  $('#nav').innerHTML = TABS.map(([k, n]) => `<a href="#${k}"${k === tab ? ' aria-current="page"' : ''}>${n}</a>`).join('');
+  const screens = { plan: planScreen, shots: shotsScreen, session: sessionScreen, manual: manualScreen, swings: () => libraryScreen('swing'), tracer: () => libraryScreen('shot'), video: videoScreen, trace: traceScreen, settings: settingsScreen };
+  await (screens[name] || planScreen)(id, () => me === turn);
+  if (me === turn) scrollTo(0, 0);
+}
+const head = (title, back) => { $('#top').innerHTML = `${back ? `<a class="btn" href="#${back}" aria-label="Back">Back</a>` : ''}<h1>${esc(title)}</h1>${back ? '' : '<a class="btn" href="#settings">Settings</a>'}`; $('#top').style.fontSize = ''; document.querySelectorAll('#top .btn').forEach(b => b.style.textDecoration = 'none'); };
+
+/* ---------- plan ---------- */
+let clock = JSON.parse(localStorage.getItem('clock') || 'null') || { i: 0, left: null, end: 0, key: '' };
+const keepClock = () => localStorage.setItem('clock', JSON.stringify(clock));
+let wake = null;
+const stayAwake = async on => { try { if (on) wake = await navigator.wakeLock?.request('screen'); else { await wake?.release(); wake = null; } } catch { /* optional */ } };
+
+function planScreen() {
+  head('Next session');
+  const issues = issuesNow(), last = S.sessions[0], top = issues[0];
+  const clubs = last?.clubs || [];
+  const auto = top?.clubs.find(c => c.n >= 5) || top?.clubs[0];
+  const focus = clubs.find(c => c.club === S.plan.focus) || clubs.find(c => c.club === auto?.club);
+  const plan = buildPlan({ type: S.plan.type, issues, focusClub: focus?.club, focusName: focus?.name, hasDriver: hasDriver() });
+  const key = `${S.plan.type}|${focus?.club}|${top?.fix}`;
+  if (clock.key !== key) clock = { i: 0, left: null, end: 0, key };
+  clock.i = Math.min(clock.i, plan.blocks.length - 1);
+  clock.left ??= plan.blocks[clock.i].m * 60;
+  const lead = top?.clubs[0];
+  const inSafari = /iPhone|iPad/.test(navigator.userAgent) && !navigator.standalone;
+  main.innerHTML = `${inSafari ? '<div class="empty" style="margin:0 0 14px"><h3>Put this on your Home Screen first</h3><p style="margin-top:6px">Tap Share, then Add to Home Screen, and open Golf Kit from its icon. Add your data there, because Safari and the icon can keep separate copies.</p></div>' : ''}
+  <div class="seg" role="group" aria-label="Session type">${[['sim', 'Simulator'], ['range', 'Range'], ['course', 'Course']].map(([k, n]) => `<button data-type="${k}" aria-pressed="${S.plan.type === k}">${n}</button>`).join('')}</div>
+  <section class="focus">${last ? `
+    <span class="k">Main thing to fix, from ${fd(last.date)}</span><h2>${esc(plan.fix.title)}</h2>
+    <p>${esc(plan.fix.why)}</p>
+    ${lead ? `<p>Furthest off: ${esc(lead.name)}, ${lead.metric === 'sd' ? `carry spread ±${lead.value.toFixed(0)} m (target ±${targetFor(lead.club, 'sd', S.targets)[1]} m)` : `${METRICS[lead.metric].name.toLowerCase()} ${lead.value > 0 ? '+' : ''}${lead.value.toFixed(1)}° (target ${targetFor(lead.club, lead.metric, S.targets).join('° to ')}°)`}.</p>` : '<p>Every club is inside its targets. Work on the same strike every time.</p>'}
+    <p class="say">Think: “${esc(plan.fix.thought)}”</p>` : `
+    <h2>Start with your shot data</h2><p>Import a Trackman report and this plan will build itself around what your shots show. Until then it uses a general strike session.</p>`}
+  </section>
+  ${last ? '' : '<p style="margin-top:12px"><a class="btn go" href="#shots" style="text-decoration:none">Add shot data</a></p>'}
+  ${S.plan.type !== 'course' && clubs.length ? `<label style="margin-top:14px">Focus club<select id="focus">${clubs.map(c => `<option value="${esc(c.club)}"${c === focus ? ' selected' : ''}>${esc(c.name)}</option>`).join('')}</select></label>` : ''}
+  <h2>${esc(plan.title)}</h2>
+  <div class="timer"><b id="time" role="timer"></b><button class="go" id="run"></button><button id="next">Next</button></div>
+  <ol class="blocks" id="blocks">${plan.blocks.map(b => `<li><span class="m">${b.m} min</span><div><h3>${esc(b.t)}</h3><p>${esc(b.d)}</p></div></li>`).join('')}</ol>
+  <button class="txt" id="reset">Restart timer</button>
+  ${plan.notes.length ? `<h2>On the course</h2>${plan.notes.map(n => `<div class="item"><h3>${esc(n.t)}</h3><p>${esc(n.d)}</p></div>`).join('')}` : ''}
+  ${issues.length > 1 && S.plan.type !== 'course' ? `<h2>Later</h2><p class="mute">One change at a time. These come next:</p>${issues.slice(1, 4).map(i => `<div class="item"><h3>${esc(FIXES[i.fix].title)}</h3><p class="mute">${i.clubs.map(c => esc(c.name)).join(', ')}</p></div>`).join('')}` : ''}
+  ${S.plan.type === 'course' ? roundsHtml() : ''}
+  <p class="mute" style="margin-top:24px">These are general drills for a right-handed golfer. Stop if anything hurts, and check big swing changes with a teaching pro.</p>`;
+
+  const paint = () => {
+    let l = clock.end ? Math.max(0, Math.ceil((clock.end - Date.now()) / 1000)) : clock.left;
+    if (clock.end && !l) { clock.end = 0; clock.left = 0; keepClock(); stayAwake(false); toast('Time is up. Tap Next when you are ready.'); }
+    $('#time').textContent = `${Math.floor(l / 60)}:${p2(l % 60)}`;
+    $('#run').textContent = clock.end ? 'Pause' : 'Start';
+    $('#next').disabled = clock.i >= plan.blocks.length - 1;
+    [...$('#blocks').children].forEach((li, i) => { li.className = i < clock.i ? 'done' : i === clock.i ? 'on' : ''; });
+  };
+  const go = i => { clock.i = i; clock.left = plan.blocks[i].m * 60; if (clock.end) clock.end = Date.now() + clock.left * 1000; keepClock(); paint(); };
+  $('#run').onclick = () => {
+    if (clock.end) { clock.left = Math.max(0, Math.ceil((clock.end - Date.now()) / 1000)); clock.end = 0; stayAwake(false); }
+    else { if (!clock.left) clock.left = plan.blocks[clock.i].m * 60; clock.end = Date.now() + clock.left * 1000; stayAwake(true); }
+    keepClock(); paint();
+  };
+  $('#next').onclick = () => go(clock.i + 1);
+  $('#reset').onclick = () => { clock.end = 0; go(0); stayAwake(false); };
+  const save = async () => { await put('kv', { id: 'plan', v: S.plan }); planScreen(); };
+  main.querySelectorAll('[data-type]').forEach(b => b.onclick = () => { S.plan.type = b.dataset.type; save(); });
+  if ($('#focus')) $('#focus').onchange = e => { S.plan.focus = e.target.value; save(); };
+  if (S.plan.type === 'course') wireRounds();
+  paint();
+  leave?.();
+  const iv = setInterval(paint, 500); leave = () => clearInterval(iv);
+}
+
+const ROUND = [['holes', 'Holes'], ['score', 'Score'], ['fairways', 'Fairways hit'], ['greens', 'Greens hit'], ['putts', 'Putts'], ['penalties', 'Penalties']];
+const roundsHtml = () => `<h2>Rounds</h2><form id="round" class="stack"><div class="g2"><label>Date<input type="date" name="date" value="${today()}" required></label><label>Course<input name="course"></label></div>
+  <div class="g3">${ROUND.map(([k, n]) => `<label>${n}<input name="${k}" inputmode="numeric" pattern="[0-9]*"${k === 'holes' ? ' value="18"' : ''}></label>`).join('')}</div>
+  <label>What cost you the most shots?<textarea name="note" rows="2"></textarea></label><button class="go">Save round</button></form>
+  ${S.rounds.map(r => `<div class="item"><div class="row"><h3 class="grow">${fd(r.date)}${r.course ? ', ' + esc(r.course) : ''}</h3><button class="txt bad" data-delround="${r.id}">Delete</button></div><p class="mute">${ROUND.filter(([k]) => r[k] != null).map(([k, n]) => `${n} ${r[k]}`).join(', ')}</p>${r.note ? `<p>${esc(r.note)}</p>` : ''}</div>`).join('')}`;
+function wireRounds() {
+  $('#round').onsubmit = async e => {
+    e.preventDefault();
+    const f = new FormData(e.target), r = { id: uid(), date: f.get('date') || today(), course: f.get('course').trim(), note: f.get('note').trim() };
+    for (const [k] of ROUND) { const v = f.get(k).trim(); r[k] = /^\d+$/.test(v) ? +v : null; }
+    if (r.score == null && !r.note) return toast('Enter a score or a note first.');
+    await put('rounds', r); await load(); planScreen(); toast('Round saved on this phone.');
+  };
+  main.querySelectorAll('[data-delround]').forEach(b => b.onclick = async () => { if (!confirmTap(b, 'Tap again to delete')) return; await del(['rounds'], b.dataset.delround); await load(); planScreen(); });
+}
+
+/* ---------- shots ---------- */
+let view = { club: '', metric: 'path' };
+function clubTable(s) {
+  const cell = (c, k, v, text) => { const t = targetFor(c.club, k, S.targets); const off = v != null && t && (v < t[0] || v > t[1]); return `<td>${off ? `<span class="off">${text} ▲</span>` : text}</td>`; };
+  return `<table><thead><tr><th>Club</th><th>Shots</th><th>Carry m</th><th>Spread ± m</th><th>Path °</th><th>Face to path °</th></tr></thead><tbody>${s.clubs.map(c => { const q = stats(c); return `<tr><td>${esc(c.name)}</td><td>${shotCount(c)}</td><td>${fmt('carry', q.carry?.avg)}</td>${cell(c, 'sd', q.carry?.sd, q.carry?.sd == null ? '–' : q.carry.sd.toFixed(0))}${cell(c, 'path', q.path?.avg, fmt('path', q.path?.avg))}${cell(c, 'ftp', q.ftp?.avg, fmt('ftp', q.ftp?.avg))}</tr>`; }).join('')}</tbody></table><p class="mute" style="margin-top:8px">▲ outside your target. Spread is the standard deviation, the same as Consistency in Trackman.</p>`;
+}
+function shotsScreen() {
+  head('Shots');
+  const names = [...new Map(S.sessions.flatMap(s => s.clubs.map(c => [c.club, c.name])))];
+  if (!names.some(([k]) => k === view.club)) view.club = names[0]?.[0] || '';
+  const last = S.sessions[0];
+  main.innerHTML = `<div class="stack"><label class="btn go">Import Trackman PDF<input type="file" id="pdf" accept="application/pdf,.pdf"></label><a class="btn" href="#manual" style="text-decoration:none">Type in averages</a></div>
+  ${last ? `<h2>${fd(last.date)}</h2>${clubTable(last)}
+    <h2>Every shot over time</h2><div class="g2"><label>Club<select id="vc">${names.map(([k, n]) => `<option value="${esc(k)}"${k === view.club ? ' selected' : ''}>${esc(n)}</option>`).join('')}</select></label>
+    <label>Number<select id="vm">${Object.entries(METRICS).map(([k, m]) => `<option value="${k}"${k === view.metric ? ' selected' : ''}>${m.name}</option>`).join('')}</select></label></div>
+    <svg class="chart" id="chart" role="img"></svg><p class="mute" id="tip" aria-live="polite"></p>
+    <h2>Sessions</h2>${S.sessions.map(s => `<div class="item"><a class="row" href="#session/${s.id}" style="color:inherit;text-decoration:none"><span class="grow"><b>${fd(s.date)}</b><br><span class="mute">${s.clubs.map(c => `${esc(c.name)} ${shotCount(c)}`).join(', ')}</span></span><span aria-hidden="true">Open</span></a></div>`).join('')}`
+    : `<div class="empty"><h3>No shots yet</h3><p style="margin-top:6px">In Trackman, save the session report as a PDF and keep it in the Files app. Then import it here. The app reads every club and shot on your phone.</p></div>`}`;
+  $('#pdf').onchange = e => importPdf(e.target.files[0]);
+  if (!last) return;
+  $('#vc').onchange = e => { view.club = e.target.value; chart(); };
+  $('#vm').onchange = e => { view.metric = e.target.value; chart(); };
+  chart();
+}
+function chart() {
+  const svg = $('#chart'), W = svg.clientWidth, H = 230, m = METRICS[view.metric], L = 44, R = 14, T = 14, B = 28;
+  const ses = [...S.sessions].reverse().map(s => ({ s, c: s.clubs.find(c => c.club === view.club) })).filter(x => x.c).map(x => ({ ...x, q: stats(x.c)[view.metric], v: (x.c.shots || []).map(k => k[view.metric]).filter(Number.isFinite) })).filter(x => x.q).slice(-12);
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  if (!ses.length) { svg.innerHTML = `<text x="0" y="30">No ${esc(m.name.toLowerCase())} readings for this club.</text>`; $('#tip').textContent = ''; return; }
+  const t = targetFor(view.club, view.metric, S.targets);
+  const vals = ses.flatMap(x => [...x.v, x.q.avg]).concat(t || []);
+  let lo = Math.min(...vals), hi = Math.max(...vals);
+  const raw = (hi - lo || 1) / 4, p = 10 ** Math.floor(Math.log10(raw)), step = [1, 2, 5, 10].map(k => k * p).find(k => k >= raw);
+  lo = Math.floor(lo / step) * step; hi = Math.ceil(hi / step) * step; if (hi === lo) hi += step;
+  const X = i => L + (W - L - R) * (i + 0.5) / ses.length, Y = v => T + (1 - (v - lo) / (hi - lo)) * (H - T - B), jit = Math.min(26, (W - L - R) / ses.length * 0.28);
+  const ticks = []; for (let v = lo; v <= hi + step / 2; v += step) ticks.push(v);
+  const dp = step < 0.1 ? 2 : step < 1 ? 1 : 0;
+  const every = Math.ceil(ses.length / Math.max(1, Math.floor((W - L - R) / 78)));
+  svg.innerHTML = (t ? `<rect x="${L}" width="${W - L - R}" y="${Y(Math.min(hi, t[1]))}" height="${Math.max(0, Y(Math.max(lo, t[0])) - Y(Math.min(hi, t[1])))}" fill="#e3efe6"/>` : '')
+    + ticks.map(v => `<line x1="${L}" x2="${W - R}" y1="${Y(v)}" y2="${Y(v)}" stroke="#d5ddd8"/><text x="${L - 6}" y="${Y(v) + 4}" text-anchor="end">${v.toLocaleString('en-GB', { minimumFractionDigits: dp, maximumFractionDigits: dp })}</text>`).join('')
+    + (ses.length > 1 ? `<polyline fill="none" stroke="#12201a" stroke-width="2" points="${ses.map((x, i) => `${X(i)},${Y(x.q.avg)}`).join(' ')}"/>` : '')
+    + ses.map((x, i) => x.v.map((v, j) => `<circle cx="${X(i) + (((j * 7) % 11) / 10 - 0.5) * 2 * jit}" cy="${Y(v)}" r="4" fill="#2a78d6" fill-opacity=".55"/>`).join('')
+      + `<line x1="${X(i) - jit - 5}" x2="${X(i) + jit + 5}" y1="${Y(x.q.avg)}" y2="${Y(x.q.avg)}" stroke="#12201a" stroke-width="3"/>`
+      + (i % every === 0 ? `<text x="${X(i)}" y="${H - 6}" text-anchor="middle">${fd(x.s.date)}</text>` : '')
+      + `<rect data-i="${i}" x="${X(i) - (W - L - R) / ses.length / 2}" width="${(W - L - R) / ses.length}" y="0" height="${H}" fill="transparent"/>`).join('');
+  const tell = i => { const x = ses[i]; $('#tip').textContent = `${fd(x.s.date)}: average ${fmt(view.metric, x.q.avg)}${m.unit === '°' ? '°' : m.unit && ' ' + m.unit}${x.q.sd != null ? `, spread ±${fmt(view.metric, x.q.sd)}` : ''}, ${x.q.n} shots.${t ? ` Green band: target ${t[0]} to ${t[1]}${m.unit}.` : ''}`; };
+  svg.setAttribute('aria-label', `${m.name} by session`);
+  svg.querySelectorAll('[data-i]').forEach(r => r.addEventListener('pointerdown', () => tell(+r.dataset.i)));
+  tell(ses.length - 1);
+}
+async function importPdf(file) {
+  if (!file) return;
+  toast('Reading the report…');
+  let r;
+  try { r = await readPdf(file); } catch (e) { console.error(e); return toast('That file could not be read as a PDF.'); }
+  if (!r.clubs.length) return toast('No shot table found in this PDF. You can type in averages instead.');
+  await reviewImport(r);
+}
+async function reviewImport(r) {
+  $('#toast').hidden = true;
+  head('Check import', 'shots');
+  const n = r.clubs.reduce((a, c) => a + c.shots.length, 0);
+  const sig = s => s.clubs.map(c => c.club + shotCount(c) + (stats(c).carry?.avg ?? 0).toFixed(2)).join('|');
+  const draft = { id: uid(), date: r.date || today(), clubs: r.clubs };
+  const same = S.sessions.some(s => s.date === draft.date && sig(s) === sig(draft));
+  main.innerHTML = `<p><b>${n} shots, ${r.clubs.length} clubs.</b> ${r.warnings.length ? 'Some numbers need a look:' : 'The averages match the ones printed in the report.'}</p>
+  ${r.warnings.map(w => `<p class="bad">${esc(w)}</p>`).join('')}${same ? '<p class="bad">You have already imported this report.</p>' : ''}
+  <label>Session date<input type="date" id="d" value="${draft.date}"></label><div style="margin-top:16px">${clubTable(draft)}</div>
+  <div class="row" style="margin-top:16px"><button class="go grow" id="ok">${same ? 'Save a second copy' : 'Save session'}</button><a class="btn" href="#shots" style="text-decoration:none" id="no">Cancel</a></div>`;
+  $('#no').onclick = e => { e.preventDefault(); route(); };
+  $('#top a').onclick = e => { e.preventDefault(); route(); };
+  $('#ok').onclick = async () => { draft.date = $('#d').value || draft.date; await put('sessions', draft); await load(); route(); toast('Session saved on this phone.'); };
+}
+function sessionScreen(id) {
+  const s = S.sessions.find(x => x.id === id);
+  if (!s) return location.replace('#shots');
+  head(fd(s.date), 'shots');
+  main.innerHTML = `${clubTable(s)}${s.clubs.map(c => { const q = stats(c), ks = Object.keys(METRICS).filter(k => q[k]); return `<h2>${esc(c.name)}</h2><table><thead><tr><th>Number</th><th>Average</th><th>Spread ±</th></tr></thead><tbody>${ks.map(k => `<tr><td>${METRICS[k].name}${METRICS[k].unit ? ` (${METRICS[k].unit})` : ''}</td><td>${fmt(k, q[k].avg)}</td><td>${q[k].sd == null ? '–' : fmt(k, q[k].sd)}</td></tr>`).join('')}</tbody></table>`; }).join('')}
+  <p style="margin-top:24px"><button class="bad" id="del">Delete session</button></p>`;
+  $('#del').onclick = async e => { if (!confirmTap(e.target, 'Tap again to delete')) return; await del(['sessions'], id); await load(); location.hash = 'shots'; };
+}
+const MANUAL = ['carry', 'path', 'ftp', 'attack', 'speed', 'smash', 'face', 'loft', 'launch', 'spin'];
+function manualScreen() {
+  head('Type in averages', 'shots');
+  main.innerHTML = `<form id="f" class="stack"><div class="g3"><label>Date<input type="date" name="date" value="${today()}"></label><label>Club<select name="club">${options(CLUBS, 'Driver')}</select></label><label>Shots<input name="n" inputmode="numeric" required></label></div>
+  <div class="g2">${MANUAL.map(k => `<label>${METRICS[k].name}${METRICS[k].unit ? `, ${METRICS[k].unit}` : ''}<input name="${k}" inputmode="text" autocomplete="off"></label>`).join('')}<label>Carry spread, ± m<input name="sd" inputmode="decimal"></label></div>
+  <p class="mute">Use a minus sign for left or downward values, for example -5.6. Clubs with the same date are kept in one session.</p><button class="go">Save</button></form>`;
+  $('#f').onsubmit = async e => {
+    e.preventDefault();
+    const f = new FormData(e.target), num = k => { const v = String(f.get(k)).trim().replace(/[−–]/, '-').replace(',', '.'); return v === '' ? null : Number(v); };
+    const n = num('n'), sd = num('sd'), v = {};
+    for (const k of MANUAL) { const x = num(k); if (x == null) continue; if (!Number.isFinite(x)) return toast(`Check ${METRICS[k].name.toLowerCase()}.`); v[k] = x; }
+    if (!Number.isInteger(n) || n < 1) return toast('Enter how many shots.');
+    if (sd != null && !(sd >= 0)) return toast('Check carry spread.');
+    if (!Object.keys(v).length) return toast('Enter at least one number.');
+    const date = f.get('date') || today(), club = f.get('club');
+    const s = S.sessions.find(x => x.date === date && x.manual) || { id: uid(), date, manual: true, clubs: [] };
+    s.clubs = s.clubs.filter(c => c.club !== club).concat({ club, name: club, n, manual: v, manualSd: sd });
+    await put('sessions', s); await load(); location.hash = 'shots'; toast('Saved on this phone.');
+  };
+}
+
+/* ---------- video library ---------- */
+function libraryScreen(type) {
+  const swing = type === 'swing';
+  head(swing ? 'Swings' : 'Shot tracer');
+  const list = S.videos.filter(v => v.type === type);
+  main.innerHTML = `<label class="btn go" style="width:100%">${swing ? 'Add swing videos' : 'Add a shot video'}<input type="file" id="add" accept="video/*"${swing ? ' multiple' : ''}></label>
+  <div id="busy" hidden><p class="mute" style="margin:12px 0 6px">Saving to this phone…</p></div>
+  ${list.length ? `<div class="lib">${list.map(v => `<a href="#${swing ? 'video' : 'trace'}/${v.id}"><span class="th" style="${v.thumb ? `background-image:url(${v.thumb})` : ''}"></span><b>${esc(v.club)}${swing ? ', ' + esc(v.angle.toLowerCase()) : ''}</b><span class="mute">${fd(v.date)}${!swing && v.trace?.saved ? ', traced' : ''}</span></a>`).join('')}</div>` : ''}
+  <div class="empty"><h3>${swing ? 'How to film a swing' : 'How to film a shot'}</h3><p style="margin-top:6px">${swing
+    ? 'Use the iPhone Camera app in Slo-mo. Put the phone on a tripod at hand height, with your whole body and the club in view. Film from behind, looking at the target, and from the front.'
+    : 'Use the normal Video mode at 60 frames a second, on a tripod that does not move. Stand the phone behind the ball, looking at the target, with plenty of sky in view. Use a white ball. Keep filming until the ball lands.'}</p></div>`;
+  $('#add').onchange = async e => {
+    const files = [...e.target.files]; if (!files.length) return;
+    $('#busy').hidden = false; let id;
+    for (const f of files) {
+      try { id = await saveVideo(f, type); }
+      catch (x) { console.error(x); toast(x?.name === 'QuotaExceededError' ? 'Not enough space on the phone for this video.' : 'This video could not be saved.'); }
+    }
+    await load();
+    if (id && files.length === 1) location.hash = `${swing ? 'video' : 'trace'}/${id}`; else route();
+  };
+}
+async function saveVideo(file, type) {
+  navigator.storage?.persist?.();
+  const id = uid(), date = file.lastModified ? isoDay(new Date(file.lastModified)) : today();
+  const thumb = await makeThumb(file);
+  await tx(['videos', 'files'], 'readwrite', t => {
+    t.objectStore('files').put({ id, blob: file, name: file.name || 'video.mov' });
+    t.objectStore('videos').put({ id, type, date, club: '7i', angle: 'Down the line', note: '', marks: {}, shapes: [], checks: {}, trace: {}, thumb });
+  });
+  return id;
+}
+async function makeThumb(file) {
+  const v = document.createElement('video'), url = URL.createObjectURL(file);
+  try {
+    v.muted = v.playsInline = true; v.preload = 'auto'; const seen = once(v, 'loadeddata', 6000); v.src = url; v.load();
+    prime(v); await seen; v.pause();
+    await seekTo(v, Math.min(0.2, v.duration / 2 || 0));
+    const c = document.createElement('canvas'), s = 360 / Math.max(v.videoWidth, v.videoHeight);
+    c.width = v.videoWidth * s; c.height = v.videoHeight * s;
+    c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+    return c.toDataURL('image/jpeg', 0.7);
+  } catch { return ''; } finally { v.removeAttribute('src'); v.load(); URL.revokeObjectURL(url); }
+}
+/** iPhone may not load a frame until the video has been told to play once. */
+const prime = async v => { try { await v.play(); v.pause(); } catch { /* the first tap on Play will do it */ } };
+const once = (el, ev, ms) => new Promise((ok, no) => { const t = setTimeout(() => no(new Error(ev + ' timed out')), ms); el.addEventListener(ev, () => { clearTimeout(t); ok(); }, { once: true }); });
+async function seekTo(v, t) {
+  t = Math.max(0, Math.min(t, (v.duration || 1e9) - 0.001));
+  if (Math.abs(v.currentTime - t) > 0.0005) { const p = once(v, 'seeked', 2000).catch(() => {}); v.currentTime = t; await p; }
+  await new Promise(r => { const k = setTimeout(r, 140); v.requestVideoFrameCallback?.(() => { clearTimeout(k); r(); }); });
+}
+/** Frames per second, measured by playing a moment at quarter speed. */
+async function measureFps(v) {
+  if (!v.requestVideoFrameCallback) return 30;
+  const back = v.currentTime, ts = [];
+  v.playbackRate = 0.25; v.currentTime = Math.min(v.duration * 0.3, 1);
+  let on = true;
+  const f = (_, m) => { ts.push(m.mediaTime); if (on) v.requestVideoFrameCallback(f); };
+  v.requestVideoFrameCallback(f);
+  try { await v.play(); } catch { return 30; }
+  await wait(900); on = false; v.pause(); v.playbackRate = 1;
+  const d = ts.slice(1).map((t, i) => t - ts[i]).filter(x => x > 0.002).sort((a, b) => a - b);
+  await seekTo(v, back);
+  if (d.length < 4) return 30;
+  const fps = 1 / d[1];                                // skipped frames only make gaps longer, so trust the shortest
+  return [24, 25, 30, 50, 60, 100, 120, 240].reduce((a, b) => Math.abs(Math.log(a / fps)) < Math.abs(Math.log(b / fps)) ? a : b);
+}
+
+/* ---------- player used by swings and tracer ---------- */
+async function player(rec, { onPaint, speeds = [1, 0.5, 0.25, 0.1], alive }) {
+  const f = await get('files', rec.id);
+  if (!alive()) return null;
+  if (!f) { main.innerHTML = '<div class="empty"><h3>The video is no longer on this phone</h3><p>iPhone may have cleared it, or it came from a backup without videos. Add the original again from Photos.</p></div>'; return null; }
+  const url = URL.createObjectURL(f.blob);
+  const box = document.createElement('div');
+  box.innerHTML = `<div class="stage view"><video playsinline muted preload="auto"></video><canvas class="over"></canvas></div>
+  <input class="scrub" type="range" min="0" max="1000" value="0" aria-label="Position in video">
+  <div class="ctl"><button data-a="back" aria-label="One frame back">− frame</button><button class="go" data-a="play">Play</button><button data-a="fwd" aria-label="One frame forward">+ frame</button><button data-a="rate" aria-label="Playback speed">1×</button></div><div class="time"></div>`;
+  main.prepend(box);
+  const v = box.querySelector('video'), cv = box.querySelector('canvas'), bar = box.querySelector('.scrub'), q = a => box.querySelector(`[data-a=${a}]`);
+  const P = { box, v, cv, file: f, fps: rec.fps || 30, stage: box.querySelector('.stage'), extra: 0, speed: 1, over: 0 };
+  let raf = 0, dead = false, dpr = Math.min(3, devicePixelRatio || 1);
+  P.fit = () => {
+    if (!v.videoWidth || dead) return;
+    const r = v.getBoundingClientRect(), s = P.stage.getBoundingClientRect();
+    cv.style.left = r.left - s.left + 'px'; cv.style.top = r.top - s.top + 'px'; cv.style.width = r.width + 'px'; cv.style.height = r.height + 'px';
+    cv.width = Math.round(r.width * dpr); cv.height = Math.round(r.height * dpr); P.paint();
+  };
+  P.paint = () => { if (dead) return; const g = cv.getContext('2d'); g.clearRect(0, 0, cv.width, cv.height); onPaint?.(g, cv.width, cv.height, v.currentTime + P.over); };
+  const label = () => { box.querySelector('.time').textContent = `${v.currentTime.toFixed(2)} s of ${(v.duration || 0).toFixed(2)} s`; q('play').textContent = v.paused && !P.running ? 'Play' : 'Pause'; };
+  P.sync = () => { bar.value = v.duration ? v.currentTime / v.duration * 1000 : 0; label(); P.paint(); };
+  let lastT = 0;
+  const loop = now => {
+    if (dead) return;
+    if (v.ended && P.over < P.extra) { P.over += (now - lastT) / 1000 * P.speed; }        // keep drawing after the clip ends
+    else if (v.ended || (v.paused && !v.ended)) { P.running = false; P.sync(); return; }
+    lastT = now; P.sync(); raf = requestAnimationFrame(loop);
+  };
+  P.play = async () => { if (v.ended || v.currentTime >= v.duration - 0.05) { P.over = 0; v.currentTime = P.from || 0; } v.playbackRate = P.speed; try { await v.play(); } catch { return toast('The video could not play.'); } P.running = true; lastT = performance.now(); cancelAnimationFrame(raf); raf = requestAnimationFrame(loop); };
+  P.pause = () => { v.pause(); P.running = false; cancelAnimationFrame(raf); label(); };
+  let want = null, seeking = false;
+  P.seek = async t => { P.pause(); P.over = 0; want = t; if (seeking) return; seeking = true; while (want != null && !dead) { const w = want; want = null; await seekTo(v, w); P.sync(); } seeking = false; };
+  P.frame = () => Math.floor(v.currentTime * P.fps + 0.01);
+  P.toFrame = n => P.seek((n + 0.5) / P.fps);
+  q('play').onclick = () => P.running ? P.pause() : P.play();
+  q('back').onclick = () => P.toFrame(Math.max(0, P.frame() - 1));
+  q('fwd').onclick = () => P.toFrame(P.frame() + 1);
+  q('rate').onclick = () => { P.speed = speeds[(speeds.indexOf(P.speed) + 1) % speeds.length]; v.playbackRate = P.speed; q('rate').textContent = P.speed + '×'; };
+  bar.oninput = () => P.seek(bar.value / 1000 * v.duration);
+  const onSize = () => P.fit(); addEventListener('resize', onSize);
+  leave = () => { dead = true; cancelAnimationFrame(raf); removeEventListener('resize', onSize); v.pause(); v.removeAttribute('src'); v.load(); URL.revokeObjectURL(url); };
+  const ready = once(v, 'loadeddata', 8000);
+  v.src = url; v.load(); prime(v);
+  try { await ready; v.pause(); } catch { if (!v.videoWidth) { toast('This video format could not be opened.'); return P; } }
+  if (dead) return null;
+  P.fit();
+  if (!rec.fps) { rec.fps = P.fps = await measureFps(v); if (dead) return null; put('videos', rec); }
+  await P.toFrame(0);
+  return P;
+}
+async function shareFile(file) {
+  if (navigator.canShare?.({ files: [file] })) { try { await navigator.share({ files: [file] }); return true; } catch (e) { if (e.name === 'AbortError') return false; } }
+  const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = file.name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 60000); return true;
+}
+const videoFooter = rec => `<h2>Details</h2><div class="g2"><label>Date<input type="date" id="v-date" value="${rec.date}"></label><label>Club<select id="v-club">${options(CLUBS, rec.club)}</select></label></div><label style="margin-top:12px">Notes<textarea id="v-note" rows="2">${esc(rec.note)}</textarea></label>
+  <div class="row" style="margin-top:14px"><button id="v-share">Share original</button><button class="bad" id="v-del">Delete video</button></div>`;
+function wireFooter(rec, P, back) {
+  const save = () => put('videos', rec);
+  $('#v-date').onchange = e => { if (e.target.value) { rec.date = e.target.value; save(); } };
+  $('#v-club').onchange = e => { rec.club = e.target.value; save(); };
+  $('#v-note').oninput = e => { rec.note = e.target.value; save(); };
+  $('#v-share').onclick = () => shareFile(new File([P.file.blob], P.file.name, { type: P.file.blob.type || 'video/quicktime' }));
+  $('#v-del').onclick = async e => { if (!confirmTap(e.target, 'Tap again to delete')) return; await del(['videos', 'files'], rec.id); await load(); location.hash = back; };
+}
+
+/* ---------- swing review ---------- */
+const PHASES = [['address', 'Address'], ['top', 'Top'], ['impact', 'Impact'], ['finish', 'Finish']];
+async function videoScreen(id, alive) {
+  const rec = S.videos.find(v => v.id === id);
+  if (!rec) return location.replace('#swings');
+  head('Swing', 'swings');
+  main.innerHTML = '';
+  let tool = '', live = null;
+  const paint = (g, W, H) => {
+    g.lineWidth = Math.max(3, W * 0.006); g.lineCap = 'round'; g.font = `600 ${Math.round(W * 0.04)}px -apple-system,sans-serif`;
+    for (const s of [...rec.shapes, live].filter(Boolean)) {
+      const [x1, y1, x2, y2] = [s.x1 * W, s.y1 * H, s.x2 * W, s.y2 * H];
+      for (const [c, w] of [['#0008', 1.8], ['#ffd93b', 1]]) {
+        g.strokeStyle = c; g.lineWidth = Math.max(3, W * 0.006) * w; g.beginPath();
+        if (s.k === 'line') { g.moveTo(x1, y1); g.lineTo(x2, y2); } else g.arc(x1, y1, Math.hypot(x2 - x1, y2 - y1), 0, 7);
+        g.stroke();
+      }
+      if (s.k === 'line') { const a = Math.abs(Math.atan2(x2 - x1, y2 - y1) * 180 / Math.PI), t = `${Math.round(Math.min(a, 180 - a))}°`; g.lineWidth = 6; g.strokeStyle = '#000a'; g.fillStyle = '#fff'; g.strokeText(t, x2 + 10, y2); g.fillText(t, x2 + 10, y2); }
+    }
+  };
+  const P = await player(rec, { onPaint: paint, alive });
+  if (!P || !alive()) return;
+  const rest = document.createElement('div'); main.append(rest);
+  const save = () => put('videos', rec);
+  const draw = () => {
+    const m = rec.marks, tempo = m.address != null && m.top > m.address && m.impact > m.top ? (m.top - m.address) / (m.impact - m.top) : null;
+    const issues = issuesNow(), list = CHECKS[rec.angle], done = list.filter(c => rec.checks[c.id]).length, first = fixFirst(rec.angle, rec.checks, issues);
+    rest.innerHTML = `
+    <h2>Draw</h2><div class="row"><button data-tool="line" aria-pressed="${tool === 'line'}"${tool === 'line' ? ' class="go"' : ''}>Line</button><button data-tool="circle" aria-pressed="${tool === 'circle'}"${tool === 'circle' ? ' class="go"' : ''}>Circle</button><button id="undo"${rec.shapes.length ? '' : ' disabled'}>Undo</button></div><p class="mute" style="margin-top:8px">${tool ? `Drag on the video to draw a ${tool}.` : 'Lines show their angle from vertical.'}</p>
+    <h2>Key positions</h2><p class="mute">Find each moment in the video, then save it here. Tap it again to jump back.</p>
+    <div class="g2">${PHASES.map(([k, n]) => `<button data-phase="${k}"${m[k] != null ? ' class="go"' : ''}>${m[k] != null ? `${n} ${m[k].toFixed(2)} s` : `Save ${n.toLowerCase()}`}</button>`).join('')}</div>
+    ${Object.keys(m).length ? '<button class="txt" id="clearmarks">Clear positions</button>' : ''}
+    ${tempo ? `<p>Tempo ${tempo.toFixed(1)} to 1, backswing to downswing. Many good players are close to 3 to 1. This is only right if the whole clip runs at one speed.</p>` : ''}
+    <h2>Check your swing</h2><div class="seg" role="group" aria-label="Camera angle">${Object.keys(CHECKS).map(a => `<button data-angle="${a}" aria-pressed="${a === rec.angle}">${a === 'Down the line' ? 'From behind' : 'From the front'}</button>`).join('')}</div>
+    <p class="mute" style="margin-top:10px">Watch the video and answer each one. The app then picks what to fix first, using your latest shot data too.</p>
+    ${list.map(c => `<div class="q"><p>${esc(c.q)}${m[c.at] != null ? ` <button class="txt" style="min-height:0;padding:2px 4px" data-jump="${c.at}">See it</button>` : ''}</p><div class="seg" role="group">${[['ok', 'Yes'], ['work', 'No'], ['na', 'Can’t tell']].map(([k, n]) => `<button data-q="${c.id}" data-v="${k}" aria-pressed="${rec.checks[c.id] === k}">${n}</button>`).join('')}</div></div>`).join('')}
+    ${first ? `<section class="focus"><span class="k">Fix this first</span><h2>${esc(first.fix)}</h2><p>${esc(first.how)}</p></section>` : done === list.length ? `<section class="focus"><span class="k">From your answers</span><h2>${list.some(c => rec.checks[c.id] === 'ok') ? 'Nothing stands out' : 'Not enough to go on'}</h2><p>${list.some(c => rec.checks[c.id] === 'ok') ? 'Keep the drill from your session plan.' : 'Film again with your whole body, the club and the ball in view.'}</p></section>` : ''}
+    ${videoFooter(rec)}`;
+    wireFooter(rec, P, 'swings');
+    P.stage.classList.toggle('view', !tool);
+    rest.querySelectorAll('[data-tool]').forEach(b => b.onclick = () => { tool = tool === b.dataset.tool ? '' : b.dataset.tool; draw(); });
+    $('#undo').onclick = () => { rec.shapes.pop(); save(); P.paint(); draw(); };
+    rest.querySelectorAll('[data-phase]').forEach(b => b.onclick = () => { const k = b.dataset.phase; if (m[k] != null) return P.seek(m[k]); m[k] = P.v.currentTime; save(); draw(); });
+    if ($('#clearmarks')) $('#clearmarks').onclick = () => { rec.marks = {}; save(); draw(); };
+    rest.querySelectorAll('[data-jump]').forEach(b => b.onclick = () => { P.seek(m[b.dataset.jump]); scrollTo({ top: 0, behavior: 'smooth' }); });
+    rest.querySelectorAll('[data-angle]').forEach(b => b.onclick = () => { rec.angle = b.dataset.angle; save(); draw(); });
+    rest.querySelectorAll('[data-q]').forEach(b => b.onclick = () => { rec.checks[b.dataset.q] = b.dataset.v; save(); draw(); });
+  };
+  const pos = e => { const r = P.cv.getBoundingClientRect(); return [(e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height]; };
+  P.cv.onpointerdown = e => { if (!tool) return; P.cv.setPointerCapture(e.pointerId); const [x, y] = pos(e); live = { k: tool, x1: x, y1: y, x2: x, y2: y }; };
+  P.cv.onpointermove = e => { if (!live) return; [live.x2, live.y2] = pos(e); P.paint(); };
+  P.cv.onpointerup = P.cv.onpointercancel = () => { if (!live) return; if (Math.hypot(live.x2 - live.x1, live.y2 - live.y1) > 0.02) { rec.shapes.push(live); save(); } live = null; P.paint(); draw(); };
+  draw();
+}
+
+/* ---------- shot tracer ---------- */
+const COLOURS = [['#ff5a1f', 'Orange'], ['#ffe14a', 'Yellow'], ['#ff3fa4', 'Pink'], ['#ffffff', 'White']];
+async function traceScreen(id, alive) {
+  const rec = S.videos.find(v => v.id === id);
+  if (!rec) return location.replace('#tracer');
+  head('Trace shot', 'tracer');
+  main.innerHTML = '';
+  const T = rec.trace = { tee: null, impact: null, found: [], manual: [], landing: null, apex: null, colour: COLOURS[0][0], hang: 4, ...rec.trace };
+  let step = T.saved ? 4 : T.tee ? 2 : 1, mode = step === 1 ? 'tee' : '', drag = null, curve = null, asp = 1;
+  const zero = () => (T.impact + 0.5) / (rec.fps || 30);          // video time of the marked frame
+  const rebuild = () => { curve = T.tee ? buildCurve(T) : null; if (P) { P.extra = curve ? Math.max(0, zero() + curve.T + 0.6 - P.v.duration) : 0; P.paint(); } };
+  const paint = (g, W, H, t) => {
+    if (!T.tee) return;
+    const tee = { x: T.tee.x * W, y: T.tee.y * H };
+    const editing = step === 3;
+    if (curve) drawTrace(g, curve, editing ? curve.T : t - zero(), tee, W, T.colour);
+    if (step <= 3) { g.strokeStyle = '#fff'; g.lineWidth = 3; g.beginPath(); g.arc(tee.x, tee.y, W * 0.022, 0, 7); g.stroke(); }
+    if (editing && curve) for (const [k, p] of [['Top', curve.top], ['Landing', T.landing]]) {
+      if (!p) continue;
+      const x = tee.x + p.x * W, y = tee.y + p.y * W;
+      g.fillStyle = '#fff'; g.strokeStyle = '#12201a'; g.lineWidth = 4; g.beginPath(); g.arc(x, y, W * 0.026, 0, 7); g.fill(); g.stroke();
+      g.font = `600 ${Math.round(W * 0.04)}px -apple-system,sans-serif`; g.strokeStyle = '#000b'; g.lineWidth = 6; g.textAlign = x > W * 0.75 ? 'right' : 'left';
+      const tx = x + (x > W * 0.75 ? -1 : 1) * W * 0.04; g.strokeText(k, tx, y + W * 0.014); g.fillText(k, tx, y + W * 0.014); g.textAlign = 'left';
+    }
+  };
+  let P = null;
+  P = await player(rec, { onPaint: paint, speeds: [1, 0.5, 0.25], alive });
+  if (!P || !alive()) return;
+  asp = P.v.videoHeight / P.v.videoWidth;
+  if (T.impact != null) { P.from = Math.max(0, zero() - 1); await P.seek(zero()); }
+  const loupe = document.createElement('canvas'); loupe.className = 'loupe'; loupe.width = loupe.height = 232; loupe.hidden = true; P.stage.append(loupe);
+  const rest = document.createElement('div'); main.append(rest);
+  const save = () => put('videos', rec);
+  const go = (s, m = '') => { step = s; mode = m; rebuild(); draw(); };
+  const ready = () => curve && (T.found.length || T.landing || T.manual.length > 1);
+  const draw = () => {
+    P.stage.classList.toggle('view', !mode && step !== 3);
+    const li = (n, t, body) => `<li class="${n === step ? 'on' : ''}"><h3>${n === step ? t : `<button class="txt" style="min-height:0;padding:0;text-align:left" data-step="${n}"${n > 1 && !T.tee || n === 4 && !ready() ? ' disabled' : ''}>${t}</button>`}</h3><div class="body">${body}</div></li>`;
+    rest.innerHTML = `<ol class="steps">
+    ${li(1, 'Mark the ball', `<p class="mute">Move to the last frame where the ball is still on the ground. Then touch the ball. Slide your finger to line up the circle.</p>${T.tee ? '<button class="go" id="teeok">Use this spot</button>' : ''}`)}
+    ${li(2, 'Find the flight', `<div id="find"><p class="mute">The app looks for the ball in the frames after impact.${T.found.length ? ` It found the ball in ${T.found.length} frames.` : ''}</p><div class="row"><button class="go" id="auto">${T.found.length ? 'Search again' : 'Find ball'}</button><button id="hand">Mark by hand</button>${ready() ? '<button id="to3">Next</button>' : ''}</div></div>
+      ${mode === 'manual' ? `<p style="margin-top:12px">Step forward and touch the ball in each frame where you can see it. ${T.manual.length} marked.</p><div class="row"><button id="unman"${T.manual.length ? '' : ' disabled'}>Undo last</button><button class="go" id="manok">Done</button></div>` : ''}`)}
+    ${li(3, 'Set the landing', `<p class="mute">${T.landing ? 'Drag Top and Landing until the line looks right.' : 'Touch the place where the ball lands. If it is out of view, touch the best guess.'}</p>
+      ${T.landing ? `<label>Time in the air, <span id="hs">${T.hang.toFixed(1)}</span> s of video<input type="range" id="hang" min="0.5" max="12" step="0.1" value="${T.hang}"></label>` : ''}
+      <div class="row">${ready() ? `<button class="go" id="to4">Next</button>` : ''}${T.landing ? '<button id="unland">Remove landing</button>' : ''}${T.apex ? '<button id="unapex">Reset top</button>' : ''}</div>`)}
+    ${li(4, 'Watch and share', `<div class="row" style="margin:8px 0 14px" role="group" aria-label="Line colour">${COLOURS.map(([c, n]) => `<button class="sw" data-c="${c}" style="background:${c}" aria-label="${n}" aria-pressed="${T.colour === c}"></button>`).join('')}</div>
+      <div class="row"><button class="go" id="watch">Watch trace</button><button id="export">Make video</button></div><p class="mute" style="margin-top:10px">The line is a picture of the flight, not a measured distance.</p>`)}
+    </ol>${videoFooter(rec)}`;
+    wireFooter(rec, P, 'tracer');
+    const on = (s, f) => { const e = rest.querySelector(s); if (e) e.onclick = f; };
+    rest.querySelectorAll('[data-step]').forEach(b => b.onclick = () => { const s = +b.dataset.step; go(s, s === 1 ? 'tee' : ''); if (s === 1 && T.impact != null) P.toFrame(T.impact); });
+    on('#teeok', () => { go(2); save(); });
+    on('#auto', autoFind);
+    on('#hand', () => { go(2, 'manual'); P.toFrame(T.impact + 1); });
+    on('#unman', () => { T.manual.pop(); save(); rebuild(); draw(); });
+    on('#manok', () => { save(); go(3); });
+    on('#to3', () => go(3)); on('#unapex', () => { T.apex = null; save(); rebuild(); draw(); });
+    on('#to4', () => { T.saved = true; save(); go(4); watch(); });
+    on('#unland', () => { T.landing = T.apex = null; save(); rebuild(); draw(); });
+    on('#watch', watch); on('#export', () => exportVideo(rec, P, curve, zero()));
+    rest.querySelectorAll('[data-c]').forEach(b => b.onclick = () => { T.colour = b.dataset.c; save(); P.paint(); draw(); });
+    const h = rest.querySelector('#hang');
+    if (h) h.oninput = () => { const f = h.value / T.landing.t; T.hang = T.landing.t = +h.value; if (T.apex) T.apex.t *= f; $('#hs').textContent = T.hang.toFixed(1); rebuild(); save(); };
+  };
+  const watch = async () => { P.from = Math.max(0, zero() - 1); await P.seek(P.from); P.play(); };
+
+  async function autoFind() {
+    const box = $('#find'), v = P.v, S1 = Math.min(1, 720 / Math.min(v.videoWidth, v.videoHeight));
+    box.innerHTML = '<p class="mute">Looking for the ball. This takes a few seconds.</p><div class="bar"><i></i></div>';
+    P.pause();
+    const W = Math.round(v.videoWidth * S1), H = Math.round(v.videoHeight * S1), c = document.createElement('canvas'); c.width = W; c.height = H;
+    const g = c.getContext('2d', { willReadFrequently: true });
+    const grey = async n => {
+      await seekTo(v, (n + 0.5) / P.fps); g.drawImage(v, 0, 0, W, H);
+      const d = g.getImageData(0, 0, W, H).data, o = new Uint8Array(W * H);
+      for (let i = 0, j = 0; j < o.length; i += 4, j++) o[j] = (d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 8;
+      return o;
+    };
+    let r = null;
+    try {
+      const N = Math.min(Math.round(P.fps * (P.fps > 100 ? 0.6 : 1)), Math.floor(v.duration * P.fps) - T.impact - 2, 75), frames = [];
+      let a = await grey(T.impact), b = await grey(T.impact + 1);
+      for (let i = 1; i <= N; i++) {
+        const n = await grey(T.impact + i + 1);
+        if (!alive()) return;
+        frames.push({ i, spots: movingSpots(a, b, n, W, H) }); a = b; b = n;
+        const bar = box.querySelector('i'); if (bar) bar.style.width = i / N * 100 + '%';
+      }
+      r = findFlight(frames, { x: T.tee.x * W, y: T.tee.y * H }, W, P.fps);
+    } catch (e) { console.error(e); }
+    if (!alive()) return;
+    T.found = r?.points || [];
+    save();
+    if (r) { toast(`Found the ball in ${T.found.length} frames. Now set the landing.`); go(3); P.seek(zero()); }
+    else { toast('The ball could not be found. Mark it by hand, or go straight to the landing.'); go(3); await P.seek(zero()); }
+  }
+
+  /* touch: tee, manual points, landing, dragging handles */
+  const pos = e => { const r = P.cv.getBoundingClientRect(); return { x: Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)), y: Math.max(0, Math.min(1, (e.clientY - r.top) / r.height)) }; };
+  const rel = p => ({ x: p.x - T.tee.x, y: (p.y - T.tee.y) * asp });
+  const magnify = p => {
+    loupe.hidden = false; loupe.style.left = p.x < 0.5 ? 'auto' : '10px'; loupe.style.right = p.x < 0.5 ? '10px' : 'auto';
+    const g = loupe.getContext('2d'), n = P.v.videoWidth * 0.11;
+    g.fillStyle = '#000'; g.fillRect(0, 0, 232, 232);
+    g.drawImage(P.v, p.x * P.v.videoWidth - n / 2, p.y * P.v.videoHeight - n / 2, n, n, 0, 0, 232, 232);
+    g.strokeStyle = '#ff5a1f'; g.lineWidth = 3; g.beginPath(); g.arc(116, 116, 22, 0, 7); g.stroke();
+  };
+  const apply = p => {
+    if (drag === 'tee') { T.tee = p; T.impact = P.frame(); T.found = []; T.manual = []; }
+    else if (drag === 'manual') { const t = (P.frame() - T.impact) / P.fps; if (t <= 0) return; T.manual = T.manual.filter(m => Math.abs(m.t - t) > 0.5 / P.fps).concat({ t, ...rel(p) }).sort((a, b) => a.t - b.t); }
+    else if (drag === 'landing') T.landing = { t: T.hang, ...rel(p) };
+    else if (drag === 'top') T.apex = { t: T.apex?.t ?? Math.max(0.05, curve.top.t), ...rel(p) };
+    rebuild();
+  };
+  P.cv.onpointerdown = e => {
+    const p = pos(e);
+    if (step === 1) drag = 'tee';
+    else if (mode === 'manual') { if (P.frame() <= T.impact) return toast('Step forward first, to a frame after impact.'); drag = 'manual'; }
+    else if (step === 3) {
+      const q = rel(p), d = (a) => a ? Math.hypot(a.x - q.x, a.y - q.y) : 9;
+      if (!T.landing) drag = 'landing';
+      else { const dl = d(T.landing), dt = d(curve?.top); if (Math.min(dl, dt) > 0.12) return; drag = dl <= dt ? 'landing' : 'top'; }
+    } else return;
+    P.pause(); P.cv.setPointerCapture(e.pointerId); apply(p); magnify(p);
+  };
+  P.cv.onpointermove = e => { if (!drag) return; const p = pos(e); apply(p); magnify(p); };
+  P.cv.onpointerup = P.cv.onpointercancel = () => { if (!drag) return; const was = drag; drag = null; loupe.hidden = true; save(); draw(); if (was === 'manual') P.toFrame(P.frame() + 1); };
+  rebuild(); draw();
+}
+
+/** Plays the clip onto a canvas with the line on top and records it on the phone. */
+async function exportVideo(rec, P, curve, zero) {
+  const C = document.createElement('canvas');
+  if (!window.MediaRecorder || !C.captureStream) return toast('This iPhone version cannot make the video. Use Watch trace with screen recording instead.');
+  P.pause();
+  const v = P.v, s = Math.min(1, 1920 / Math.max(v.videoWidth, v.videoHeight));
+  C.width = Math.round(v.videoWidth * s / 2) * 2; C.height = Math.round(v.videoHeight * s / 2) * 2;
+  const g = C.getContext('2d'), sheet = document.createElement('div'); sheet.className = 'sheet';
+  sheet.innerHTML = '<p>Making the video. Keep the app open.</p><button id="x">Cancel</button>'; sheet.prepend(C); document.body.append(sheet);
+  let stop = false; sheet.querySelector('#x').onclick = () => { stop = true; };
+  const from = Math.max(0, zero - 2), end = zero + (curve?.T || 0) + 1;
+  await seekTo(v, from);
+  const frame = t => { g.drawImage(v, 0, 0, C.width, C.height); drawTrace(g, curve, t - zero, { x: rec.trace.tee.x * C.width, y: rec.trace.tee.y * C.height }, C.width, rec.trace.colour); };
+  frame(from);
+  const type = ['video/mp4;codecs=avc1.640028', 'video/mp4', 'video/webm'].find(t => MediaRecorder.isTypeSupported(t));
+  let file = null;
+  try {
+    const chunks = [], mr = new MediaRecorder(C.captureStream(30), { mimeType: type, videoBitsPerSecond: 12e6 });
+    mr.ondataavailable = e => e.data.size && chunks.push(e.data);
+    const done = new Promise(r => mr.onstop = r);
+    mr.start(500); v.playbackRate = 1; await v.play();
+    let over = 0, last = performance.now();
+    await new Promise(ok => { const f = now => { if (v.ended) over += (now - last) / 1000; last = now; const t = v.currentTime + over; frame(t); if (stop || t >= end && (v.ended || t > end + 1)) ok(); else requestAnimationFrame(f); }; requestAnimationFrame(f); });
+    v.pause(); mr.stop(); await done;
+    const base = type.split(';')[0];
+    if (!stop && chunks.length) file = new File(chunks, `golf-shot-${rec.date}.${base.endsWith('mp4') ? 'mp4' : 'webm'}`, { type: base });
+  } catch (e) { console.error(e); toast('The video could not be made on this phone.'); }
+  if (!file) { v.pause(); sheet.remove(); return; }
+  sheet.innerHTML = '<h2 style="margin:0">Your video is ready</h2><p>Tap Share, then Save Video to keep it in Photos.</p><div class="row"><button class="go" id="s">Share</button><button id="c">Close</button></div>';
+  sheet.querySelector('#s').onclick = () => shareFile(file); sheet.querySelector('#c').onclick = () => sheet.remove();
+}
+
+/* ---------- settings ---------- */
+const TARGETS = [['ftp', 'Face to path, ± °'], ['pathMin', 'Club path from, °'], ['pathMax', 'Club path to, °'], ['sdWood', 'Carry spread, driver and woods, ± m'], ['sdIron', 'Carry spread, irons, ± m'], ['sdWedge', 'Carry spread, wedges, ± m']];
+async function offlineReady() { try { const reg = await navigator.serviceWorker?.getRegistration(); const ks = await caches.keys(); return !!reg?.active && ks.some(k => k.startsWith('golf-kit-')); } catch { return false; } }
+async function settingsScreen(_, alive) {
+  head('Settings', 'plan');
+  const ok = await offlineReady(), est = await navigator.storage?.estimate?.().catch(() => null), kept = await navigator.storage?.persisted?.().catch(() => false);
+  if (!alive()) return;
+  main.innerHTML = `<div class="empty"><h3>${ok ? 'Ready to use without internet' : 'Not ready for offline use yet'}</h3><p style="margin-top:6px">${ok ? 'The whole app is saved on this phone. Test it once in Airplane Mode.' : 'Stay online and open the app again in a few seconds.'}</p></div>
+  <h2>Storage</h2><p>${est ? `${(est.usage / 1e6).toLocaleString('en-GB', { maximumFractionDigits: 0 })} MB used, with room for about ${((est.quota - est.usage) / 1e9).toFixed(1)} GB. ` : ''}${kept ? 'iPhone has agreed to keep this data.' : 'iPhone may clear this data if the phone runs low on space.'} Keep your original videos in Photos.</p>
+  <h2>Backup</h2><p class="mute">Saves sessions, rounds, notes and drawings to one file. Videos are not included: share those one at a time from their own page.</p><div class="row"><button class="go" id="bk">Save backup</button><label class="btn">Restore backup<input type="file" id="rs" accept="application/json,.json"></label></div>
+  <h2>Targets</h2><form id="t" class="stack">${TARGETS.map(([k, n]) => `<label>${n}<input name="${k}" value="${S.targets[k]}" inputmode="text"></label>`).join('')}<div class="row"><button class="go">Save targets</button></div></form>
+  <h2>Privacy</h2><p>Your videos and shot data stay on this phone. The app never sends them anywhere.</p>`;
+  $('#bk').onclick = async () => {
+    const data = { app: 'golf-kit', version: 1, sessions: await all('sessions'), videos: await all('videos'), rounds: await all('rounds'), kv: await all('kv') };
+    if (await shareFile(new File([JSON.stringify(data)], `golf-kit-backup-${today()}.json`, { type: 'application/json' }))) toast('Backup file made.');
+  };
+  $('#rs').onchange = async e => {
+    try {
+      const d = JSON.parse(await e.target.files[0].text());
+      if (d.app !== 'golf-kit') throw new Error('Wrong file');
+      const safe = x => x && typeof x.id === 'string' && /^[\w-]+$/.test(x.id);
+      await tx(['sessions', 'videos', 'rounds', 'kv'], 'readwrite', t => { for (const s of ['sessions', 'videos', 'rounds', 'kv']) (d[s] || []).filter(safe).forEach(x => t.objectStore(s).put(x)); });
+      await load(); toast('Backup restored.'); route();
+    } catch { toast('That is not a Golf Kit backup file.'); }
+  };
+  $('#t').onsubmit = async e => {
+    e.preventDefault(); const f = new FormData(e.target), v = {};
+    for (const [k, n] of TARGETS) { v[k] = Number(String(f.get(k)).replace(/[−–]/, '-')); if (!Number.isFinite(v[k]) || String(f.get(k)).trim() === '') return toast(`Check “${n}”.`); }
+    if (v.pathMin >= v.pathMax || v.ftp <= 0) return toast('Check the path and face targets.');
+    S.targets = v; await put('kv', { id: 'targets', v }); toast('Targets saved.');
+  };
+}
+
+/* ---------- start ---------- */
+addEventListener('hashchange', route);
+addEventListener('unhandledrejection', e => { console.error(e.reason); toast('Something went wrong. Your saved data is safe.'); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && clock.end) stayAwake(true); });
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(console.error);
+try { await load(); await route(); } catch (e) { console.error(e); main.innerHTML = '<div class="empty"><h3>The app could not open its storage</h3><p>Turn off Private Browsing, or close and open the app again.</p></div>'; }

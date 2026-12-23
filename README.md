@@ -1,0 +1,16 @@
+# Golf Kit
+
+A golf practice app for iPhone that works without internet. Everything stays on the phone.
+
+- **Plan:** a 45-minute simulator or range session, or a course plan, built by fixed rules from the latest shot data
+- **Shots:** imports Trackman PDF reports, or typed averages
+- **Swings:** video library with slow motion, frame steps, drawing and a guided swing check
+- **Tracer:** finds the ball in a tripod video and draws its flight
+
+## Install on iPhone
+1. Open the app address in Safari.
+2. Tap Share, then Add to Home Screen.
+3. Open Golf Kit from its icon while online and wait for Settings to say "Ready to use without internet".
+
+There is no build step and no server. When a file changes, raise `VERSION` in `sw.js`.
+PDF reading uses [PDF.js](https://mozilla.github.io/pdf.js/) (Apache 2.0, see `vendor/pdfjs-LICENSE`).
