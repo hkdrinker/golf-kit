@@ -1,6 +1,7 @@
 import { METRICS, readPdf, stats, shotCount } from './trackman.js';
 import { DEFAULT_TARGETS, FIXES, CHECKS, analyse, buildPlan, fixFirst, kind, targetFor } from './coach.js';
 import { nameFor, sessionNote, roundNote, videoNote } from './vault.js';
+import { metro, start as metroStart, stop as metroStop, setVolume, clampBpm, MIN, MAX } from './metronome.js';
 import { movingSpots, findFlight, buildCurve, drawTrace } from './tracer.js';
 
 /* ---------- helpers ---------- */
@@ -51,12 +52,14 @@ async function load() {
   S.sessions.sort(byDate); S.videos.sort(byDate); S.rounds.sort(byDate);
   Object.assign(S.targets, (await get('kv', 'targets'))?.v);
   Object.assign(S.plan, (await get('kv', 'plan'))?.v);
+  const m = (await get('kv', 'metro'))?.v;
+  if (m && !metro.playing) { metro.bpm = clampBpm(+m.bpm || 72); metro.group = +m.group || 1; metro.volume = m.volume ?? 0.8; S.step = +m.step || 1; S.unit = m.unit || 'bpm'; }
 }
 const issuesNow = () => analyse(S.sessions[0], S.targets);
 const hasDriver = () => S.sessions.some(s => s.clubs.some(c => kind(c.club) === 'driver'));
 
 /* ---------- screens ---------- */
-const TABS = [['plan', 'Plan'], ['shots', 'Shots'], ['swings', 'Swings'], ['tracer', 'Tracer']];
+const TABS = [['plan', 'Plan'], ['shots', 'Shots'], ['swings', 'Swings'], ['tracer', 'Tracer'], ['tempo', 'Tempo']];
 let leave = null, turn = 0;
 async function route() {
   const me = ++turn;
@@ -64,7 +67,7 @@ async function route() {
   const [name, id] = (location.hash.slice(1) || 'plan').split('/');
   const tab = { video: 'swings', trace: 'tracer', session: 'shots', manual: 'shots', vault: 'shots' }[name] || name;
   $('#nav').innerHTML = TABS.map(([k, n]) => `<a href="#${k}"${k === tab ? ' aria-current="page"' : ''}>${n}</a>`).join('');
-  const screens = { plan: planScreen, shots: shotsScreen, session: sessionScreen, manual: manualScreen, swings: () => libraryScreen('swing'), tracer: () => libraryScreen('shot'), video: videoScreen, trace: traceScreen, settings: settingsScreen, vault: vaultScreen };
+  const screens = { plan: planScreen, shots: shotsScreen, session: sessionScreen, manual: manualScreen, swings: () => libraryScreen('swing'), tracer: () => libraryScreen('shot'), video: videoScreen, trace: traceScreen, settings: settingsScreen, vault: vaultScreen, tempo: tempoScreen };
   await (screens[name] || planScreen)(id, () => me === turn);
   if (me === turn) scrollTo(0, 0);
 }
@@ -74,7 +77,7 @@ const head = (title, back) => { $('#top').innerHTML = `${back ? `<a class="btn" 
 let clock = JSON.parse(localStorage.getItem('clock') || 'null') || { i: 0, left: null, end: 0, key: '' };
 const keepClock = () => localStorage.setItem('clock', JSON.stringify(clock));
 let wake = null;
-const stayAwake = async on => { try { if (on) wake = await navigator.wakeLock?.request('screen'); else { await wake?.release(); wake = null; } } catch { /* optional */ } };
+const stayAwake = async on => { try { if (on) wake = await navigator.wakeLock?.request('screen'); else if (!metro.playing) { await wake?.release(); wake = null; } } catch { /* optional */ } };
 
 function planScreen() {
   head('Next session');
@@ -646,6 +649,58 @@ async function vaultScreen(_, alive) {
   });
 }
 
+/* ---------- metronome ---------- */
+const STEPS = { bpm: [1, 2, 5, 10], sec: [0.01, 0.05, 0.1, 0.25] };
+function tempoScreen() {
+  head('Metronome');
+  S.unit ??= 'bpm'; S.step ??= 1;
+  if (!STEPS[S.unit].includes(S.step)) S.step = STEPS[S.unit][0];
+  const sec = S.unit === 'sec', gap = () => 60 / metro.bpm;
+  const save = () => put('kv', { id: 'metro', v: { bpm: metro.bpm, group: metro.group, volume: metro.volume, step: S.step, unit: S.unit } });
+  const pick = (name, list, cur, label) => `<div class="seg" role="group" aria-label="${label}">${list.map(([v, n]) => `<button data-${name}="${v}" aria-pressed="${v === cur}">${n}</button>`).join('')}</div>`;
+  main.innerHTML = `${pick('unit', [['bpm', 'Beats a minute'], ['sec', 'Seconds apart']], S.unit, 'How to set the speed')}
+  <div class="tempo"><button id="down" aria-label="${sec ? 'Shorter gap' : 'Slower'}">−</button><label><input id="val" inputmode="decimal" autocomplete="off" aria-label="${sec ? 'Seconds between beats' : 'Beats a minute'}"><span id="other"></span></label><button id="up" aria-label="${sec ? 'Longer gap' : 'Faster'}">+</button></div>
+  <button class="go big" id="toggle"></button>
+  <div class="dots" id="dots" aria-hidden="true"></div>
+  <h2>Change speed by</h2>${pick('step', STEPS[S.unit].map(v => [v, sec ? `${v} s` : v]), S.step, 'Step size')}
+  <h2>High tone</h2>${pick('group', [[1, 'Off'], [2, 'Every 2'], [3, 'Every 3'], [4, 'Every 4']], metro.group, 'High tone')}
+  <p class="mute" style="margin-top:10px">With Every 4, start back on beat 1, reach the top on beat 3 and hit on the high tone. That gives a backswing about twice as long as the downswing. Start slow and pick the speed that feels smooth.</p>
+  <label style="margin-top:18px">Volume<input type="range" id="vol" min="0" max="1" step="0.05" value="${metro.volume}"></label>
+  <p class="mute">Keep the app open while it plays. It carries on when you change tabs.</p>`;
+  const val = $('#val');
+  const paint = () => {
+    if (document.activeElement !== val) val.value = sec ? gap().toFixed(2) : +metro.bpm.toFixed(1);
+    $('#other').textContent = sec ? `${metro.bpm.toFixed(0)} beats a minute` : `${gap().toFixed(2)} seconds apart`;
+    $('#toggle').textContent = metro.playing ? 'Stop' : 'Start';
+    $('#dots').innerHTML = '<i></i>'.repeat(metro.group);
+  };
+  const set = v => { if (!Number.isFinite(v) || v <= 0) return false; metro.bpm = clampBpm(sec ? 60 / v : v); save(); paint(); return true; };
+  const nudge = d => { val.blur(); const now = sec ? gap() : metro.bpm; set(+(Math.round((now + d * S.step) / S.step) * S.step).toFixed(2)); };
+  const hold = (btn, d) => {                              // press and hold to keep changing
+    let t, iv; const end = () => { clearTimeout(t); clearInterval(iv); };
+    btn.onpointerdown = () => { nudge(d); t = setTimeout(() => iv = setInterval(() => nudge(d), 110), 450); };
+    btn.onpointerup = btn.onpointerleave = btn.onpointercancel = end;
+    btn.onclick = e => { if (e.detail === 0) nudge(d); };  // keyboard and VoiceOver
+    return end;
+  };
+  const ends = [hold($('#down'), -1), hold($('#up'), 1)];
+  val.onfocus = () => val.select();
+  val.onchange = () => { const v = Number(val.value.replace(',', '.')); val.blur(); if (!set(v)) { toast('Enter a number.'); paint(); } else if (metro.bpm === MIN || metro.bpm === MAX) toast(`The range is ${MIN} to ${MAX} beats a minute.`); };
+  val.onkeydown = e => { if (e.key === 'Enter') val.blur(); };
+  $('#toggle').onclick = async () => {
+    if (metro.playing) { metroStop(); if (!clock.end) stayAwake(false); }
+    else { try { await metroStart(); stayAwake(true); } catch { toast('The sound could not start. Try again.'); } }
+    paint();
+  };
+  $('#vol').oninput = e => { setVolume(+e.target.value); save(); };
+  main.querySelectorAll('[data-unit]').forEach(b => b.onclick = () => { S.unit = b.dataset.unit; S.step = STEPS[S.unit][0]; save(); tempoScreen(); });
+  main.querySelectorAll('[data-step]').forEach(b => b.onclick = () => { S.step = +b.dataset.step; save(); tempoScreen(); });
+  main.querySelectorAll('[data-group]').forEach(b => b.onclick = () => { metro.group = +b.dataset.group; save(); tempoScreen(); });
+  metro.onBeat = n => { const d = $('#dots')?.children[n]; if (!d) return; [...$('#dots').children].forEach(x => x.className = ''); void d.offsetWidth; d.className = metro.group > 1 && n === metro.group - 1 ? 'on hi' : 'on'; };
+  leave = () => { ends.forEach(f => f()); metro.onBeat = null; };
+  paint();
+}
+
 /* ---------- settings ---------- */
 const TARGETS = [['ftp', 'Face to path, ± °'], ['pathMin', 'Club path from, °'], ['pathMax', 'Club path to, °'], ['sdWood', 'Carry spread, driver and woods, ± m'], ['sdIron', 'Carry spread, irons, ± m'], ['sdWedge', 'Carry spread, wedges, ± m']];
 async function offlineReady() { try { const reg = await navigator.serviceWorker?.getRegistration(); const ks = await caches.keys(); return !!reg?.active && ks.some(k => k.startsWith('golf-kit-')); } catch { return false; } }
@@ -683,6 +738,6 @@ async function settingsScreen(_, alive) {
 /* ---------- start ---------- */
 addEventListener('hashchange', route);
 addEventListener('unhandledrejection', e => { console.error(e.reason); toast('Something went wrong. Your saved data is safe.'); });
-document.addEventListener('visibilitychange', () => { if (!document.hidden && clock.end) stayAwake(true); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && (clock.end || metro.playing)) stayAwake(true); });
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(console.error);
 try { await load(); await route(); } catch (e) { console.error(e); main.innerHTML = '<div class="empty"><h3>The app could not open its storage</h3><p>Turn off Private Browsing, or close and open the app again.</p></div>'; }

@@ -1,6 +1,6 @@
 // Keeps the whole app on the phone. Change VERSION whenever a file changes.
-const VERSION = 'golf-kit-2';
-const FILES = ['./', 'index.html', 'style.css', 'app.js', 'trackman.js', 'coach.js', 'tracer.js', 'vault.js', 'manifest.webmanifest',
+const VERSION = 'golf-kit-3';
+const FILES = ['./', 'index.html', 'style.css', 'app.js', 'trackman.js', 'coach.js', 'tracer.js', 'vault.js', 'metronome.js', 'manifest.webmanifest',
   'icon-180.png', 'icon-192.png', 'icon-512.png', 'vendor/pdf.min.mjs', 'vendor/pdf.worker.min.mjs'];
 
 self.addEventListener('install', e => e.waitUntil(
