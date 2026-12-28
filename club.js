@@ -18,13 +18,13 @@ export function unshift(grey, W, H, [dx, dy]) {
   return o;
 }
 
-/** The scene without the golfer: the middle grey value of each pixel over the swing, with the darkest and lightest value around it, so a tiny camera shake is ignored. */
+/** The scene without the golfer: the middle grey value of each pixel over the swing, with the darkest and lightest value around it, so a tiny camera shake is ignored. noise is how much each pixel flickers. */
 export function background(greys, W, H) {
   const pick = greys.length <= 25 ? greys : Array.from({ length: 25 }, (_, i) => greys[Math.floor((i + 0.5) / 25 * greys.length)]);
-  const n = pick.length, half = n >> 1, size = W * H, m = new Uint8Array(size), v = new Uint8Array(n);
-  for (let i = 0; i < size; i++) { for (let k = 0; k < n; k++) v[k] = pick[k][i]; m[i] = v.sort()[half]; }
+  const n = pick.length, half = n >> 1, size = W * H, m = new Uint8Array(size), noise = new Uint8Array(size), v = new Uint8Array(n);
+  for (let i = 0; i < size; i++) { for (let k = 0; k < n; k++) v[k] = pick[k][i]; v.sort(); m[i] = v[half]; noise[i] = Math.min(40, (v[Math.floor(n * 0.75)] - v[n >> 2]) / 2); }
   const run = (src, f, d) => { const o = new Uint8Array(src); for (let i = d; i < size - d; i++) o[i] = f(src[i - d], src[i], src[i + d]); return o; };
-  return { lo: run(run(m, Math.min, 1), Math.min, W), hi: run(run(m, Math.max, 1), Math.max, W) };
+  return { lo: run(run(m, Math.min, 1), Math.min, W), hi: run(run(m, Math.max, 1), Math.max, W), noise };
 }
 
 const inside = (x, y, [ax, ay, bx, by, r]) => { const dx = bx - ax, dy = by - ay, u = Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy || 1))); return (x - ax - u * dx) ** 2 + (y - ay - u * dy) ** 2 < r * r; };
@@ -33,8 +33,8 @@ const inside = (x, y, [ax, ay, bx, by, r]) => { const dx = bx - ax, dy = by - ay
  * Possible club heads in one frame, best first: the far ends of thin lines that start at the hands.
  * T is the length of the torso in pixels. body is a list of [x1, y1, x2, y2, radius]: the line may cross it but not end in it.
  */
-export function clubEnds(grey, back, W, H, hand, T, body) {
-  const step = Math.max(1, T / 140), far = 2.4 * T, near = 0.1 * T, found = [], { lo, hi } = back;
+export function clubEnds(grey, back, W, H, hand, T, body, longest = 2.4 * T) {
+  const step = Math.max(1, T / 140), far = longest, near = 0.1 * T, found = [], { lo, hi, noise } = back;
   const diff = (x, y) => { x = Math.round(x); y = Math.round(y); if (x < 0 || y < 0 || x >= W || y >= H) return -1; const i = y * W + x, g = grey[i]; return g > hi[i] ? g - hi[i] : g < lo[i] ? lo[i] - g : 0; };
   for (let a = 0; a < 360; a += 1.5) {
     const c = Math.cos(a * Math.PI / 180), s = Math.sin(a * Math.PI / 180);
@@ -47,7 +47,7 @@ export function clubEnds(grey, back, W, H, hand, T, body) {
         if (body.some(b => inside(x, y, b))) continue;
         const w = T * 0.045 + r * 0.05, mid = Math.max(m, diff(x - s * step, y + c * step), diff(x + s * step, y - c * step));
         const side = Math.max(diff(x - s * w, y + c * w), diff(x + s * w, y - c * w));
-        sum += Math.min(1, Math.max(0, (mid - 0.7 * side - 3) / 14)) - 0.42;
+        sum += Math.min(1, Math.max(0, (mid - 0.7 * side - 3) / (6 + 4 * noise[Math.round(y) * W + Math.round(x)]))) - 0.42;
         if (sum < -0.1 * T / step) break;
         if (!best || sum > best.sum) best = { sum, x, y, r };
       }
@@ -66,23 +66,26 @@ export function dropFixed(frames, T) {
   return frames.map(f => ({ ...f, ends: f.ends.filter(e => frames.filter(g => Math.hypot(g.hand[0] - f.hand[0], g.hand[1] - f.hand[1]) > 0.35 * T && g.ends.some(q => Math.hypot(q.x - e.x, q.y - e.y) < 0.05 * T)).length < 4) }));
 }
 
-/** Picks one end per frame so that the whole path is smooth. frames: [{t, ends}]. down is the length of the downswing in seconds. */
+/** Picks one end per frame so that the whole path is smooth: the club head should carry on roughly as it was moving. frames: [{t, ends}]. down is the length of the downswing in seconds. */
 export function linkEnds(frames, T, down) {
   const MISS = 0.08;
-  let prev = [{ c: 0, last: null, path: null }];
+  let prev = [{ c: 0, last: null, vx: 0, vy: 0, path: null }];
   for (const f of frames) {
-    const next = [], step = (e, p, c) => ({ c, last: e ? { e, t: f.t } : p.last, path: { e, up: p.path } });
-    for (const p of prev) next.push(step(null, p, p.c + MISS));                                  // not seen: remember where it was
+    const next = prev.map(p => ({ ...p, c: p.c + MISS, path: { e: null, up: p.path } }));          // not seen: remember where it was
     for (const e of f.ends) {
-      let best = null;
+      const own = [];
       for (const p of prev) {
-        let c = p.c - e.score;
-        if (p.last) { const d = Math.hypot(e.x - p.last.e.x, e.y - p.last.e.y) / T, dt = Math.max(1e-6, (f.t - p.last.t) / down); if (d / dt > 40) continue; c += 0.45 * d; }
-        if (!best || c < best.c) best = step(e, p, c);
+        let c = p.c - e.score, vx = 0, vy = 0;
+        if (p.last) {
+          const dt = Math.max(1e-6, (f.t - p.last.t) / down), dx = (e.x - p.last.x) / T, dy = (e.y - p.last.y) / T, d = Math.hypot(dx, dy); if (d / dt > 40) continue;
+          const keep = Math.min(1, 0.05 / dt); vx = dx / dt; vy = dy / dt;
+          c += 0.2 * d + 0.5 * Math.min(d + 0.1, Math.hypot(dx - p.vx * dt * keep, dy - p.vy * dt * keep));
+        }
+        own.push({ c, last: { x: e.x, y: e.y, t: f.t }, vx, vy, path: { e, up: p.path } });
       }
-      if (best) next.push(best);
+      own.sort((a, b) => a.c - b.c); next.push(...own.slice(0, 3));
     }
-    prev = next.sort((a, b) => a.c - b.c).slice(0, 60);
+    prev = next.sort((a, b) => a.c - b.c).slice(0, 80);
   }
   const out = []; for (let q = prev[0]?.path; q; q = q.up) out.unshift(q.e);
   return out;
@@ -95,16 +98,37 @@ const blobs = (p, W, H, T) => {
 };
 /**
  * The club head in each frame, as {t, x, y} from 0 to 1, or without x and y where it was not seen.
- * shots: [{t, p, hand, grey}] with p and hand from 0 to 1. pause is called between frames so the screen can update.
+ * shots: [{t, p, hand, grey}] with p and hand from 0 to 1. m has the times of address, top and impact. pause is called between frames so the screen can update.
  */
-export async function followClub(shots, W, H, down, pause = () => {}) {
+export async function followClub(shots, W, H, m, pause = () => {}) {
   if (shots.length < 8) return [];
+  const down = m.impact - m.top, lift = Uint8Array.from({ length: 256 }, (_, i) => 255 * (i / 255) ** 0.55);      // brightens shadows, where a dark club would be lost
   const T = shots.map(({ p }) => Math.hypot((p.shL[0] + p.shR[0] - p.hipL[0] - p.hipR[0]) / 2 * W, (p.shL[1] + p.shR[1] - p.hipL[1] - p.hipR[1]) / 2 * H)).sort((a, b) => a - b)[shots.length >> 1];
-  const moved = shots.map(s => shake(shots[0].grey, s.grey, W, H)), pics = shots.map((s, i) => unshift(s.grey, W, H, moved[i])), back = background(pics, W, H), frames = [];
-  for (const [i, s] of shots.entries()) {
-    const [dx, dy] = moved[i], hand = [s.hand[0] * W - dx, s.hand[1] * H - dy];
-    frames.push({ t: s.t, hand, ends: clubEnds(pics[i], back, W, H, hand, T, blobs(s.p, W, H, T).map(([a, b, c, d, r]) => [a - dx, b - dy, c - dx, d - dy, r])) });
-    if (i % 4 === 3) await pause((i + 1) / shots.length);
+  const lit = shots.map(s => s.grey.map(v => lift[v])), moved = lit.map(g => shake(lit[0], g, W, H)), pics = lit.map((g, i) => unshift(g, W, H, moved[i])), back = background(pics, W, H);
+  const hands = shots.map((s, i) => [s.hand[0] * W - moved[i][0], s.hand[1] * H - moved[i][1]]), feet = shots.map(({ p }, i) => Math.max(p.anL[1], p.anR[1]) * H - moved[i][1]);
+  const look = (i, longest) => ({ t: shots[i].t, hand: hands[i], ends: clubEnds(pics[i], back, W, H, hands[i], T, blobs(shots[i].p, W, H, T).map(([a, b, c, d, r]) => [a - moved[i][0], b - moved[i][1], c - moved[i][0], d - moved[i][1], r]), longest) });
+  // At address the club head rests on the ground. Find the spot that most of those frames agree on.
+  let start = null;
+  if (m.address != null) {
+    const early = shots.map((s, i) => i).filter(i => shots[i].t <= m.address + down * 0.05).map(i => look(i).ends.filter(e => e.y > feet[i] - 0.35 * T)), all = early.flat();
+    for (const e of all) { const votes = early.map(l => Math.max(0, ...l.filter(q => Math.hypot(q.x - e.x, q.y - e.y) < 0.12 * T).map(q => q.score))), sum = votes.reduce((a, b) => a + b, 0); if (votes.filter(Boolean).length >= early.length * 0.4 && (!start || sum > start.sum)) start = { x: e.x, y: e.y, sum }; }
   }
-  return linkEnds(dropFixed(frames, T), T, down).map((e, i) => e ? { t: shots[i].t, x: (e.x + moved[i][0]) / W, y: (e.y + moved[i][1]) / H } : { t: shots[i].t });
+  const i0 = shots.findIndex(s => s.t >= m.address), longest = start ? Math.min(2.4 * T, 1.4 * Math.hypot(start.x - hands[Math.max(0, i0)][0], start.y - hands[Math.max(0, i0)][1])) : 2.4 * T, frames = [];
+  for (let i = 0; i < shots.length; i++) { frames.push(look(i, longest)); if (i % 4 === 3) await pause((i + 1) / shots.length); }
+  const linked = dropFixed(frames, T);
+  if (start) {
+    const hit = shots.reduce((b, s, i) => Math.abs(s.t - m.impact) < Math.abs(shots[b].t - m.impact) ? i : b, 0), near = e => Math.hypot(e.x - start.x, e.y - start.y);
+    linked.forEach((f, i) => {
+      if (f.t <= m.address) f.ends = [{ x: start.x, y: start.y, score: 1 }];
+      else if (i === hit) { f.ends = f.ends.filter(e => near(e) < 0.7 * T); f.ends.push({ x: start.x, y: start.y, score: 0.6 }); }       // the club comes back to the ball
+    });
+  }
+  const from = hands[Math.max(0, i0)];
+  for (const f of linked) {
+    // Without a club head at address, a line that stops close to the hands is mostly a shaft whose far part is lost in the dark.
+    if (!start) f.ends = f.ends.filter(e => Math.hypot(e.x - f.hand[0], e.y - f.hand[1]) > 0.5 * T);
+    // While the hands are where they were at address, before and at impact, the club points down.
+    if (m.address != null && f.t <= m.impact && Math.hypot(f.hand[0] - from[0], f.hand[1] - from[1]) < 0.3 * T) f.ends = f.ends.filter(e => e.y > f.hand[1]);
+  }
+  return linkEnds(linked, T, down).map((e, i) => e ? { t: shots[i].t, x: (e.x + moved[i][0]) / W, y: (e.y + moved[i][1]) / H } : { t: shots[i].t });
 }

@@ -23,17 +23,31 @@ function body(f, aspect) {
 }
 const torso = bs => median(bs.map(b => dist(b.hip, b.sh))) || 0.2;
 
-/** Removes the small shaking of points between frames. Each point is averaged with nearby frames where it was in almost the same place, so real movement is not blurred. */
+/** Value at 0 of a curve (a parabola) through nearby points, ignoring points that jump out of line. n: [[time, value, weight]]. */
+function curveAt(n, reach) {
+  let trust = n.map(() => 1), fit = 0;
+  for (let round = 0; round < 3; round++) {
+    let s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0, y0 = 0, y1 = 0, y2 = 0;
+    n.forEach(([t, y, c], i) => { const u = t / reach, w = (1 - Math.min(1, Math.abs(u)) ** 3) ** 3 * c * trust[i], q = u * u; s0 += w; s1 += w * u; s2 += w * q; s3 += w * q * u; s4 += w * q * q; y0 += w * y; y1 += w * y * u; y2 += w * y * q; });
+    s2 += 1e-9; s4 += 1e-6 * s0 + 1e-9;
+    const d = s0 * (s2 * s4 - s3 * s3) - s1 * (s1 * s4 - s3 * s2) + s2 * (s1 * s3 - s2 * s2); if (Math.abs(d) < 1e-12) return s0 ? y0 / s0 : n[0][1];
+    fit = (y0 * (s2 * s4 - s3 * s3) - s1 * (y1 * s4 - s3 * y2) + s2 * (y1 * s3 - s2 * y2)) / d;
+    const g = (s0 * (y1 * s4 - y2 * s3) - y0 * (s1 * s4 - s3 * s2) + s2 * (s1 * y2 - s2 * y1)) / d, h = (s0 * (s2 * y2 - s3 * y1) - s1 * (s1 * y2 - s2 * y1) + y0 * (s1 * s3 - s2 * s2)) / d;
+    const off = n.map(([t, y]) => { const u = t / reach; return Math.abs(y - fit - g * u - h * u * u); }), lim = 5 * median(off) + 1e-6;
+    trust = off.map(o => o < lim ? (1 - (o / lim) ** 2) ** 2 : 0);
+  }
+  return fit;
+}
+/** Removes the shaking of points between frames by fitting a smooth curve through each point's movement. Arms get a shorter curve in the downswing, where they are fast. */
 export function steady(frames, aspect, m) {
-  const T = torso(frames.map(f => body(f, aspect))), span = (m.impact - m.top) * 0.6, noise = 0.07 * T;
-  let out = frames;
-  for (let pass = 0; pass < 2; pass++) out = out.map((f, i) => {
-    const near = []; for (let k = i; k >= 0 && f.t - out[k].t < span * 2; k--) near.push(out[k]); for (let k = i + 1; k < out.length && out[k].t - f.t < span * 2; k++) near.push(out[k]);
-    const p = {};
+  const T = torso(frames.map(f => body(f, aspect))), down = m.impact - m.top;
+  const out = frames.map(f => {
+    const fast = f.t > m.top - down * 0.15 && f.t < m.impact + down * 0.6, p = {};
     for (const k in f.p) {
-      const [x, y, c] = f.p[k]; let sx = 0, sy = 0, sw = 0;
-      for (const g of near) { const [a, b] = g.p[k], d = Math.hypot((a - x) * aspect, b - y) / noise, w = Math.exp(-(((g.t - f.t) / span) ** 2) - d * d); sx += a * w; sy += b * w; sw += w; }
-      p[k] = [sx / sw, sy / sw, c];
+      const reach = down * (/^(el|wr)/.test(k) ? (fast ? 0.22 : 0.45) : fast ? 0.45 : 0.8);
+      let r = reach, near; do { near = frames.filter(g => Math.abs(g.t - f.t) < r); r *= 1.4; } while (near.length < 7 && r < reach * 8);
+      const fit = j => curveAt(near.map(g => [g.t - f.t, g.p[k][j], g.p[k][2] + 0.05]), r / 1.4);
+      p[k] = [fit(0), fit(1), f.p[k][2]];
     }
     return { t: f.t, p };
   });
@@ -87,8 +101,8 @@ export function findPhases(frames, aspect) {
 /** Which moments to look at closely once the swing is roughly known. */
 export function closeUp(m, duration, fps) {
   const out = [], down = m.impact - m.top, add = (a, b, n) => { const s = Math.max((b - a) / n, 1 / fps); for (let t = a; t < b; t += s) out.push(t); };
-  add(Math.max(0, m.start - down * 0.8), m.top - down * 0.3, 45);
-  add(m.top - down * 0.3, m.impact + down * 0.4, 50);
+  add(Math.max(0, m.start - down * 0.8), m.top - down * 0.3, 55);
+  add(m.top - down * 0.3, m.impact + down * 0.4, 60);
   add(m.impact + down * 0.4, Math.min(duration, m.end + down * 0.5), 25);
   return out.map(t => (Math.floor(t * fps) + 0.5) / fps).filter((t, i, a) => t < duration && t !== a[i - 1]);
 }
@@ -216,7 +230,7 @@ function poseAt(frames, t) {
   for (const k in b.p) p[k] = [0, 1, 2].map(j => a.p[k][j] + (b.p[k][j] - a.p[k][j]) * u);
   return p;
 }
-/** Club head positions with short gaps filled. A gap is filled around the hands, because that is how a club moves. */
+/** Club head positions with short gaps filled. A gap is filled around the hands, because that is how a club moves. After a long gap the point gets cut: true, and the line is left out there. */
 function clubTrack(rec) {
   const { frames, aspect, club } = rec.pose, m = rec.marks, fixed = rec.clubFix || []; if (!club?.length && !fixed.length) return [];
   const hold = (m.impact - m.top) * 0.08, end = m.impact + (m.impact - m.top) * 0.35, from = m.address ?? m.top;
@@ -225,11 +239,13 @@ function clubTrack(rec) {
   const pts = seen.map(arm), out = [], gap = (m.impact - m.top) * 0.06;
   pts.forEach((c, i) => {
     const b = pts[i - 1];
-    if (b && c.t - b.t > gap) { let turn = c.a - b.a; turn = Math.atan2(Math.sin(turn), Math.cos(turn)); const n = Math.min(12, Math.ceil((c.t - b.t) / gap));
+    let turn = b ? c.a - b.a : 0; turn = Math.atan2(Math.sin(turn), Math.cos(turn));
+    const tapped = b && (b.fixed || c.fixed), cut = b && (Math.abs(turn) > (tapped ? 2.8 : 2.1) || c.t - b.t > (m.impact - m.top) * (tapped ? 1 : c.t > m.top ? 0.3 : 0.6));
+    if (b && !cut && c.t - b.t > gap) { const n = Math.min(12, Math.ceil((c.t - b.t) / gap));
       for (let k = 1; k < n; k++) { const u = k / n, t = b.t + (c.t - b.t) * u, h = wrist(poseAt(frames, t)), a = b.a + turn * u, r = b.r + (c.r - b.r) * u; out.push({ t, x: h[0] + Math.cos(a) * r / aspect, y: h[1] + Math.sin(a) * r, guess: true }); } }
-    out.push(c);
+    out.push(cut ? { ...c, cut } : c);
   });
-  return out.map((c, i, a) => c.fixed || !i || i === a.length - 1 ? c : { ...c, x: (a[i - 1].x + 2 * c.x + a[i + 1].x) / 4, y: (a[i - 1].y + 2 * c.y + a[i + 1].y) / 4 });
+  return out.map((c, i, a) => c.fixed || c.cut || !i || i === a.length - 1 || a[i + 1].cut ? c : { ...c, x: (a[i - 1].x + 2 * c.x + a[i + 1].x) / 4, y: (a[i - 1].y + 2 * c.y + a[i + 1].y) / 4 });
 }
 /** Share of the swing in which the club head was really seen. */
 export const clubSeen = rec => { const c = (rec.pose?.club || []).filter(q => q.t >= (rec.marks.address ?? rec.marks.top) && q.t <= rec.marks.impact); return c.length ? c.filter(q => q.x != null).length / c.length : 0; };
@@ -237,14 +253,14 @@ function drawClub(g, rec, t, P, lw) {
   const all = clubTrack(rec), pts = all.filter(c => c.t <= t + 1e-3); if (pts.length < 2) return;
   const m = rec.marks;
   for (const [from, to, colour] of [[-Infinity, m.top, '#4db8ff'], [m.top, Infinity, '#ff7a1f']]) {
-    const part = pts.filter(c => c.t >= from && c.t <= to); if (part.length < 2) continue;
-    for (const [c, k] of [['#0008', 3], [colour, 1.7]]) {
+    const parts = []; for (const c of pts) if (c.t >= from && c.t <= to) { if (c.cut || !parts.length) parts.push([]); parts.at(-1).push(c); }
+    for (const part of parts) if (part.length > 1) for (const [c, k] of [['#0008', 3], [colour, 1.7]]) {
       g.strokeStyle = c; g.lineWidth = lw * k; g.beginPath(); g.moveTo(...P([part[0].x, part[0].y]));
       for (let i = 1; i < part.length - 1; i++) g.quadraticCurveTo(...P([part[i].x, part[i].y]), ...P([(part[i].x + part[i + 1].x) / 2, (part[i].y + part[i + 1].y) / 2]));
       g.lineTo(...P([part.at(-1).x, part.at(-1).y])); g.stroke();
     }
   }
-  if (t <= all.at(-1).t) { const c = pts.at(-1); g.fillStyle = c.t <= m.top ? '#4db8ff' : '#ff7a1f'; g.strokeStyle = '#fff'; g.lineWidth = lw; g.beginPath(); g.arc(...P([c.x, c.y]), lw * 2.6, 0, 7); g.fill(); g.stroke(); }
+  if (t <= all.at(-1).t && !(all[pts.length]?.cut && t - pts.at(-1).t > (m.impact - m.top) * 0.08)) { const c = pts.at(-1); g.fillStyle = c.t <= m.top ? '#4db8ff' : '#ff7a1f'; g.strokeStyle = '#fff'; g.lineWidth = lw; g.beginPath(); g.arc(...P([c.x, c.y]), lw * 2.6, 0, 7); g.fill(); g.stroke(); }
 }
 /** From address to impact: a dashed ring where the head started, and a solid ring where it is now. */
 function drawHead(g, rec, t, p, P, lw, h) {
