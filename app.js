@@ -2,7 +2,7 @@ import { METRICS, readPdf, stats, shotCount } from './trackman.js';
 import { DEFAULT_TARGETS, FIXES, analyse, buildPlan, kind, targetFor } from './coach.js';
 import { nameFor, sessionNote, roundNote, videoNote } from './vault.js';
 import { metro, start as metroStart, stop as metroStop, setVolume, clampBpm, MIN, MAX } from './metronome.js';
-import { ANGLES, LEVEL, PHASES, findPhases, closeUp, analyseSwing, checkText, valueText, drawBody, drawPanel, PANEL, drawReport, steady, handAt, clubSeen } from './swing.js';
+import { APP, ANALYSIS, ANGLES, LEVEL, PHASES, findPhases, closeUp, analyseSwing, checkText, valueText, drawBody, drawPanel, PANEL, drawReport, steady, handAt, clubSeen } from './swing.js';
 import { findStrike, followClub } from './club.js';
 import { POSE_CACHE, poseReady, getPose, tracker } from './pose.js';
 import { movingSpots, findFlight, buildCurve, drawTrace } from './tracer.js';
@@ -423,12 +423,12 @@ async function videoScreen(id, alive) {
   const save = () => put('videos', rec);
   const draw = () => {
     const m = rec.marks, issues = issuesNow();
-    const res = rec.pose ? analyseSwing(rec, S.height, issues) : null, f = res?.fix?.advice; shown = res; panel.hidden = !res; P.box.classList.toggle('read', !!res); P.fit();
+    const res = rec.pose ? analyseSwing(rec, S.height, issues) : null, f = res?.fix?.advice, old = res && !(rec.pose.app >= ANALYSIS); shown = res; panel.hidden = !res; P.box.classList.toggle('read', !!res); P.fit();
     rest.innerHTML = `
     <h2>Camera angle</h2><div class="seg" role="group" aria-label="Camera angle">${Object.entries(ANGLES).map(([a, n]) => `<button data-angle="${a}" aria-pressed="${a === rec.angle}">${n.name}</button>`).join('')}</div>
     <p class="mute" style="margin-top:10px">${ANGLES[rec.angle].how}</p>
     <div class="g2"><label>Club<select id="s-club">${options(CLUBS, rec.club)}</select></label><label>Your height, cm<input id="s-height" inputmode="numeric" value="${S.height ?? ''}"></label></div>
-    <p style="margin-top:14px"><button class="${res ? '' : 'go '}big" id="analyse">${res ? 'Analyse again' : 'Analyse swing'}</button></p>
+    <p style="margin-top:14px"><button class="${res && !old ? '' : 'go '}big" id="analyse">${res ? 'Analyse again' : 'Analyse swing'}</button></p>${old ? '<p class="note">This result was made by an older version of the app. Tap Analyse again before you make a coach video.</p>' : ''}
     ${res ? `${res.notes.map(n => `<p class="note">${esc(n)}</p>`).join('')}
     ${f ? `<section class="focus"><span class="k">Fix this first</span><h2>${esc(f.fix)}</h2><p>${esc(f.why)}</p>${res.fix.link ? '<p>Your latest shot data points the same way.</p>' : ''}<ol class="drills">${f.drills.map(d => `<li>${esc(d)}</li>`).join('')}</ol></section>` : res.seen ? '<section class="focus"><span class="k">Compared with good players</span><h2>Every measured check is in range</h2><p>Keep the drill from your session plan.</p></section>' : ''}
     ${res.strengths.length ? `<h2>Strong points</h2><p>${res.strengths.map(c => `${esc(c.name)}: ${valueText(c)}`).join('<br>')}</p>` : ''}
@@ -516,7 +516,7 @@ async function trackSwing(rec, P) {
     w.show('Following the club head…', 0.88);
     const club = pic ? await followClub(shots, pic.W, pic.H, { ...marks, behind, ball: strike }, async k => { w.show('', 0.88 + k * 0.1); await wait(0); }) : [];
     if (w.stop) return false;
-    rec.pose = { aspect, frames: body.map(f => ({ t: f.t, p: Object.fromEntries(Object.entries(f.p).map(([k, q]) => [k, q.map(n => Math.round(n * 1e4) / 1e4)])) })), club }; rec.clubFix = []; rec.stills = {};
+    rec.pose = { aspect, frames: body.map(f => ({ t: f.t, p: Object.fromEntries(Object.entries(f.p).map(([k, q]) => [k, q.map(n => Math.round(n * 1e4) / 1e4)])) })), club, app: APP }; rec.clubFix = []; rec.stills = {};
     rec.marks = marks;
     for (const [k] of PHASES) if (rec.marks[k] != null) { await seekTo(v, rec.marks[k]); rec.stills[k] = still(rec, P, rec.marks[k]); }
     return true;
@@ -821,6 +821,7 @@ async function settingsScreen(_, alive) {
   <h2>Vault</h2><p class="mute">Send your notes and videos to your Obsidian vault, only when you choose.</p><a class="btn go" href="#vault" style="text-decoration:none">Save to vault</a>
   <h2>Backup</h2><p class="mute">Saves sessions, rounds, notes and drawings to one file. Videos are not included: share those one at a time from their own page.</p><div class="row"><button class="go" id="bk">Save backup</button><label class="btn">Restore backup<input type="file" id="rs" accept="application/json,.json"></label></div>
   <h2>Targets</h2><form id="t" class="stack">${TARGETS.map(([k, n]) => `<label>${n}<input name="${k}" value="${S.targets[k]}" inputmode="text"></label>`).join('')}<div class="row"><button class="go">Save targets</button></div></form>
+  <h2>Version</h2><p>Golf Kit version ${APP}. With internet on, the app updates itself when you open it.</p>
   <h2>Privacy</h2><p>Your videos and shot data stay on this phone. They leave it only when you tap Share or Save to vault yourself.</p>`;
   if ($('#pose')) $('#pose').onclick = async e => { e.target.disabled = true; e.target.textContent = 'Downloading…'; try { await getPose(); } catch { toast('The download did not finish. Check your internet and try again.'); } if (alive()) route(); };
   $('#bk').onclick = async () => {
@@ -848,5 +849,11 @@ async function settingsScreen(_, alive) {
 addEventListener('hashchange', route);
 addEventListener('unhandledrejection', e => { console.error(e.reason); toast('Something went wrong. Your saved data is safe.'); });
 document.addEventListener('visibilitychange', () => { if (!document.hidden && (clock.end || metro.playing)) stayAwake(true); });
+if ('serviceWorker' in navigator) {
+  // Update to a new version by itself: look for one each time the app is opened, and reload once nothing is running.
+  const busy = () => document.querySelector('.sheet') || clock.end || metro.playing || /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName), had = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (!had) return; const go = () => busy() ? setTimeout(go, 3000) : location.reload(); go(); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && !busy()) navigator.serviceWorker.getRegistration().then(r => r?.update()).catch(() => {}); });
+}
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').then(() => navigator.serviceWorker.ready).then(async () => { if (!await poseReady()) await getPose(); }).catch(console.warn);
 try { await load(); await route(); } catch (e) { console.error(e); main.innerHTML = '<div class="empty"><h3>The app could not open its storage</h3><p>Turn off Private Browsing, or close and open the app again.</p></div>'; }

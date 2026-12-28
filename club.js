@@ -144,7 +144,7 @@ export function findStrike(shots, W, H, m) {
   const legs = [i0, shots.length - 1].flatMap(i => blobs(shots[i].p, W, H, T).map(([a, b, c, d, r]) => [a - moved[i][0], b - moved[i][1], c - moved[i][0], d - moved[i][1], r + 0.06 * T]));
   // The ball lies clear of the feet, and in front of the toes when filmed from behind.
   const can = (x, y) => Math.hypot(x - hand[0], y - hand[1]) > 0.8 * T && !legs.some(b => inside(x, y, b)) && (!m.behind || face * x > toe + 0.15 * T), times = shots.map(s => s.t), last = times.at(-1);
-  const ball = findBall(pics, times, W, H, [t => t >= from && t < m.top, t => t > Math.max(m.impact + down * 0.3, last - down)], T, hand, ground, can); if (!ball) return null;
+  const ball = findBall(pics, times, W, H, [t => t >= from && t < m.top, t => t > Math.max(m.impact + down * 0.3, Math.min(last - down, times.at(-6)))], T, hand, ground, can); if (!ball) return null;
   const r = Math.max(1, Math.round(0.015 * T)), bright = pics.map(g => { let sum = 0, n = 0; for (let y = -r; y <= r; y++) for (let x = -r; x <= r; x++) { const v = g[(Math.round(ball.y) + y) * W + Math.round(ball.x) + x]; if (v != null) { sum += v; n++; } } return sum / n; });
   const mean = f => { const a = bright.filter((_, i) => f(times[i])); return a.reduce((x, y) => x + y, 0) / a.length; }, half = (mean(t => t >= from && t < m.top) + mean(t => t > last - down * 0.5)) / 2;
   let k = -1; bright.forEach((v, i) => { if (v > half) k = i; }); if (k < 0 || times[k] <= m.top || k === shots.length - 1) return null;

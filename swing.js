@@ -2,6 +2,8 @@
 import { kind } from './coach.js';
 
 export const PHASES = [['address', 'Address'], ['top', 'Top'], ['impact', 'Impact'], ['finish', 'Finish']];
+/** The version of the app, the same number as VERSION in sw.js, and the last version that changed how a swing is analysed. Results from before that are out of date. */
+export const APP = 10, ANALYSIS = 10;
 export const ANGLES = {
   'Down the line': { name: 'Behind the ball', how: 'Phone behind the ball, looking at the target. Measures posture, hips, back knee and head movement.' },
   'Face-on': { name: 'Facing the ball', how: 'Phone in front of you, looking at your chest. Measures side-to-side movement of hips and head, body tilt and left arm.' },
@@ -99,7 +101,7 @@ export function findPhases(frames, aspect, rough) {
   let best = null, up = rough ? level(down * 0.14) : raw;
   if (rough) {
     let j = near(rough.hit ?? rough.impact); if (rough.hit == null) for (let k = 0; k < n; k++) if (Math.abs(t[k] - rough.impact) < down * 0.5 && up[k] < up[j]) j = k;
-    const i = most(near(rough.top - down * 0.5), near(t[j] - down * 0.15)); if (i >= j) return null;
+    const from = Math.min(rough.top - down * 0.5, rough.hit != null ? rough.hit - (rough.hit - rough.start) * 0.35 : Infinity), i = most(near(from), near(t[j] - down * 0.15));       // with the strike known, a top that was found too late can be put right if (i >= j) return null;
     best = { i: turn(i, j), j, e: most(j, near(Math.max(rough.finish, t[j] + down))) };
   } else for (const round of [0, 1]) {
     if (round) { if (!best) return null; up = level((t[best.j] - t[best.i]) * 0.14); }
@@ -362,6 +364,7 @@ export function drawPanel(g, rec, res, t, x, y, w) {
     text(c ? SHORT[c.id] : 'Checks good', tx + tw / 2, yy + th * 0.17, s, 600, '#d5e0da', 'center');
     text(c ? (value == null ? '–' : valueText({ ...c, value }).replace(' to 1', ':1')) : held ? `${res.good} of ${res.seen}` : '–', tx + tw / 2, yy + th * 0.48, s * 1.9, 750, value == null && c ? '#7f8f87' : colour, 'center');
     if (c) text(held && c.level ? `${LEVEL[c.level].mark} ${LEVEL[c.level].word}` : value == null ? '' : 'Live', tx + tw / 2, yy + th * 0.72, s * 0.95, 700, held && c.level ? colour : '#9fb0a7', 'center');
+    if (!c) text(`Golf Kit ${rec.pose.app ?? 'old'}`, tx + tw / 2, yy + th * 0.89, s * 0.95, 500, '#7f8f87', 'center');       // which version did this analysis
     if (c) text(checkText(c), tx + tw / 2, yy + th * 0.89, s * 0.95, 500, '#b9c8c0', 'center');
   });
   g.restore();
