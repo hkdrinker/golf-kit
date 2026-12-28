@@ -3,7 +3,7 @@ import { DEFAULT_TARGETS, FIXES, analyse, buildPlan, kind, targetFor } from './c
 import { nameFor, sessionNote, roundNote, videoNote } from './vault.js';
 import { metro, start as metroStart, stop as metroStop, setVolume, clampBpm, MIN, MAX } from './metronome.js';
 import { ANGLES, LEVEL, PHASES, findPhases, closeUp, analyseSwing, checkText, valueText, drawBody, drawPanel, PANEL, drawReport, steady, handAt, clubSeen } from './swing.js';
-import { followClub } from './club.js';
+import { findStrike, followClub } from './club.js';
 import { POSE_CACHE, poseReady, getPose, tracker } from './pose.js';
 import { movingSpots, findFlight, buildCurve, drawTrace } from './tracer.js';
 
@@ -432,7 +432,7 @@ async function videoScreen(id, alive) {
     ${res ? `${res.notes.map(n => `<p class="note">${esc(n)}</p>`).join('')}
     ${f ? `<section class="focus"><span class="k">Fix this first</span><h2>${esc(f.fix)}</h2><p>${esc(f.why)}</p>${res.fix.link ? '<p>Your latest shot data points the same way.</p>' : ''}<ol class="drills">${f.drills.map(d => `<li>${esc(d)}</li>`).join('')}</ol></section>` : res.seen ? '<section class="focus"><span class="k">Compared with good players</span><h2>Every measured check is in range</h2><p>Keep the drill from your session plan.</p></section>' : ''}
     ${res.strengths.length ? `<h2>Strong points</h2><p>${res.strengths.map(c => `${esc(c.name)}: ${valueText(c)}`).join('<br>')}</p>` : ''}
-    <h2>You and good players</h2>${res.checks.map(c => `<div class="cmp"><div class="grow"><b>${esc(c.name)}</b>${m[c.at] != null ? ` <button class="txt see" data-jump="${c.at}">See it</button>` : ''}<br><span class="mute">Good players ${checkText(c)}</span></div><div class="you"><b>${valueText(c)}</b>${c.level ? `<br><span class="lv ${c.level}">${LEVEL[c.level].mark} ${LEVEL[c.level].word}</span>` : ''}</div></div>`).join('')}
+    <h2>You and good players</h2><div class="tiles">${res.checks.map(c => `<div class="tile ${c.level || ''}"><b>${esc(c.name)}</b><strong>${valueText(c)}</strong>${c.level ? `<span class="lv ${c.level}">${LEVEL[c.level].mark} ${LEVEL[c.level].word}</span>` : ''}<span class="rng">Good: ${checkText(c)}</span>${m[c.at] != null ? `<button class="txt see" data-jump="${c.at}">See it</button>` : ''}</div>`).join('')}</div>
     <details><summary>Where the good-player ranges come from</summary>${res.checks.map(c => `<p><b>${esc(c.name)}.</b> ${c.basis}. ${esc(c.src)}.</p>`).join('')}<p>Tour data comes from 3D sensors or multi-camera systems. This app uses one phone camera, so treat small differences as normal. It does not measure hip turn, club face or club path.</p></details>
     <div class="row" style="margin-top:18px"><button class="go" id="coach">Make coach video</button><button id="report">Share report</button><button id="lines" aria-pressed="${body}">${body ? 'Hide lines' : 'Show lines'}</button></div>
     <h2>Club head path</h2><p class="mute">${rec.pose.club ? (clubSeen(rec) < 0.6 ? 'The club head was hard to see in parts of this video, so check the line. ' : '') + 'Blue is the backswing and orange is the downswing. A dashed line is worked out, not seen. If a point is wrong, pause there, tap Fix club head, then tap the club head in the video.' : 'Tap Analyse again to add the club head path to this swing.'}</p>
@@ -506,12 +506,15 @@ async function trackSwing(rec, P) {
     const rough = findPhases(sorted(), aspect);
     if (!rough) { toast(frames.size < n * 0.3 ? 'Your body could not be seen clearly. Film with your whole body in view and good light.' : 'No full swing was found. Use a clip with one whole swing, from address to finish.'); return false; }
     if (!await scan(closeUp(rough, v.duration, P.fps), 'Measuring your swing…', 0.5, 0.88, true)) return false;
-    const all = sorted(), down = rough.impact - rough.top, near = all.filter(f => f.t >= rough.start - down * 1.5 && f.t <= rough.end + down), found = findPhases(near, aspect) || rough;
+    const all = sorted(), down = rough.impact - rough.top, near = all.filter(f => f.t >= rough.start - down * 1.5 && f.t <= rough.end + down), behind = rec.angle === 'Down the line', [pic] = pics.values();
+    const tidy = m => steady(near, aspect, { top: m.top, impact: m.impact }), first = findPhases(tidy(rough), aspect, rough) || rough;
+    const strike = pic ? findStrike(near.filter(f => pics.has(f.t)).map(f => ({ t: f.t, p: f.p, hand: handAt(f.p), grey: pics.get(f.t).grey })), pic.W, pic.H, { ...first, behind }) : null;
+    const found = strike ? findPhases(tidy({ top: first.top, impact: strike.t }), aspect, { ...first, impact: strike.t, hit: strike.t }) || first : first;
     const marks = Object.fromEntries(PHASES.filter(([k]) => found[k] != null).map(([k]) => [k, found[k]]));
-    const d = marks.impact - marks.top, body = steady(all.filter(f => f.t >= rough.start - down * 1.5 && f.t <= Math.max(rough.end + down, (marks.finish ?? marks.impact) + 2.5)), aspect, marks), first = [...pics.values()][0];
+    const d = marks.impact - marks.top, body = steady(all.filter(f => f.t >= rough.start - down * 1.5 && f.t <= Math.max(rough.end + down, (marks.finish ?? marks.impact) + 2.5)), aspect, marks);
     const shots = body.filter(f => pics.has(f.t) && f.t >= (marks.address ?? found.start ?? marks.top) - d * 0.3 && f.t <= marks.impact + d * 0.35).map(f => ({ t: f.t, p: f.p, hand: handAt(f.p), grey: pics.get(f.t).grey }));
     w.show('Following the club head…', 0.88);
-    const club = first ? await followClub(shots, first.W, first.H, { ...marks, behind: rec.angle === 'Down the line' }, async k => { w.show('', 0.88 + k * 0.1); await wait(0); }) : [];
+    const club = pic ? await followClub(shots, pic.W, pic.H, { ...marks, behind, ball: strike }, async k => { w.show('', 0.88 + k * 0.1); await wait(0); }) : [];
     if (w.stop) return false;
     rec.pose = { aspect, frames: body.map(f => ({ t: f.t, p: Object.fromEntries(Object.entries(f.p).map(([k, q]) => [k, q.map(n => Math.round(n * 1e4) / 1e4)])) })), club }; rec.clubFix = []; rec.stills = {};
     rec.marks = marks;

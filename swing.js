@@ -23,6 +23,25 @@ function body(f, aspect) {
 }
 const torso = bs => median(bs.map(b => dist(b.hip, b.sh))) || 0.2;
 
+/**
+ * Where the hands are in each body frame. Both hands hold one club, but in dark clothes one wrist is often placed wrongly.
+ * So this picks the left wrist, the right wrist or their middle in every frame, whichever makes the shortest way through the swing.
+ */
+function handPath(bs) {
+  const T = torso(bs), cost = [], from = [], picks = bs.map(b => dist(b.p.wrL, b.p.wrR) < 0.35 * T ? [b.hand] : [b.hand, b.p.wrL, b.p.wrR]);
+  bs.forEach((b, i) => {
+    cost[i] = []; from[i] = [];
+    const apart = dist(b.p.wrL, b.p.wrR) / T, shoulder = b.sh, reach = q => Math.max(0, dist(q, shoulder) / T - 1.35);
+    picks[i].forEach((q, k) => {
+      const own = (k ? 0.03 : 0.25 * apart) + 0.1 * (1 - q[2]) + reach(q); if (!i) { cost[i][k] = own; return; }
+      let best = 0, low = Infinity; picks[i - 1].forEach((u, j) => { const c = cost[i - 1][j] + dist(u, q) / T; if (c < low) { low = c; best = j; } });
+      cost[i][k] = low + own; from[i][k] = best;
+    });
+  });
+  const out = []; let k = cost.at(-1).indexOf(Math.min(...cost.at(-1))); for (let i = bs.length - 1; i >= 0; i--) { out[i] = picks[i][k]; k = from[i][k]; }
+  return out;
+}
+
 /** Value at 0 of a curve (a parabola) through nearby points, ignoring points that jump out of line. n: [[time, value, weight]]. */
 function curveAt(n, reach) {
   let trust = n.map(() => 1), fit = 0;
@@ -40,7 +59,9 @@ function curveAt(n, reach) {
 }
 /** Removes the shaking of points between frames by fitting a smooth curve through each point's movement. Arms get a shorter curve in the downswing, where they are fast. */
 export function steady(frames, aspect, m) {
-  const T = torso(frames.map(f => body(f, aspect))), down = m.impact - m.top;
+  const bs = frames.map(f => body(f, aspect)), T = torso(bs), down = Math.max(0.1, m.impact - m.top), path = handPath(bs);
+  // A wrist far from the hands is a mistake: both hands are on the club.
+  frames = frames.map((f, i) => { const p = { ...f.p }; for (const k of ['wrL', 'wrR']) if (dist(bs[i].p[k], path[i]) > 0.3 * T) p[k] = [path[i][0] / aspect, path[i][1], Math.min(p[k][2], 0.3)]; return { t: f.t, p }; });
   const out = frames.map(f => {
     const fast = f.t > m.top - down * 0.15 && f.t < m.impact + down * 0.6, p = {};
     for (const k in f.p) {
@@ -60,34 +81,51 @@ export function steady(frames, aspect, m) {
 export const handAt = p => wrist(p);
 
 /* ---------- find the swing ---------- */
-/** Address, top, impact and finish times, or null when there is no swing. The fastest downswing wins, so practice swings are ignored. */
-export function findPhases(frames, aspect) {
+/** Address, top, impact and finish times, or null when there is no swing. The fastest downswing wins, so practice swings are ignored. rough is an earlier, coarser answer for the same swing, with hit when the time of the strike is known. */
+export function findPhases(frames, aspect, rough) {
   const bs = frames.map(f => body(f, aspect)); if (bs.length < 8) return null;
-  const T = torso(bs), up = bs.map(b => (b.hip[1] - b.hand[1]) / T), t = bs.map(b => b.t), n = bs.length;
-  let best = null;
-  for (let j = 1; j < n; j++) {
-    if (up[j] > 0.3 || up[j] > up[j - 1] || (j + 1 < n && up[j] > up[j + 1])) continue;       // a low point of the hands
-    let i = j; for (let k = j - 1; k >= 0 && up[k] > up[i] - 0.3; k--) if (up[k] > up[i]) i = k;
-    if (up[i] < 0.7) continue;                                                                   // hands never got high
-    let e = j; for (let k = j + 1; k < n && up[k] > up[e] - 0.3; k++) if (up[k] > up[e]) e = k;
-    if (up[e] < 0.6) continue;                                                                   // no follow-through
-    const speed = (up[i] - up[j]) / (t[j] - t[i]);
-    if (!best || speed > best.speed) best = { speed, i, j, e };
+  const T = torso(bs), path = handPath(bs), t = bs.map(b => b.t), n = bs.length, hipY = i => median(bs.slice(Math.max(0, i - 2), i + 3).map(b => b.hip[1])), raw = path.map((h, i) => (hipY(i) - h[1]) / T);
+  // The middle value over a short time, so that one bad frame does not make a top or a low point.
+  const level = w => raw.map((_, i) => { let l = i, r = i; while (l > 0 && t[i] - t[l - 1] <= w) l--; while (r < n - 1 && t[r + 1] - t[i] <= w) r++; const k = Math.min(i - l, r - i); return median(raw.slice(i - k, i + k + 1)); });
+  const down = rough ? rough.impact - rough.top : 0, near = x => t.reduce((b, v, k) => Math.abs(v - x) < Math.abs(t[b] - x) ? k : b, 0), most = (a, b) => { let k = a; for (let q = a; q <= b; q++) if (up[q] > up[k]) k = q; return k; };
+  // The end of the backswing. Some golfers pause at the top, and then the downswing starts at the end of the pause.
+  const turn = (i, j) => {
+    const until = by => { let q = i; for (let k = i + 1; k < j; k++) if (up[k] > up[i] - by) q = k; return q; };
+    let q = until(0.2), first = i; while (first > 0 && up[first - 1] > up[i] - 0.3) first--;
+    if (t[q] - t[first] > (t[j] - t[q]) * 0.8) q = until(0.35);
+    let top = q; for (let k = q - 1; k >= i && t[q] - t[k] < (t[j] - t[q]) * 0.45; k--) if (up[k] > up[top]) top = k;
+    return top;
+  };
+  let best = null, up = rough ? level(down * 0.14) : raw;
+  if (rough) {
+    let j = near(rough.hit ?? rough.impact); if (rough.hit == null) for (let k = 0; k < n; k++) if (Math.abs(t[k] - rough.impact) < down * 0.5 && up[k] < up[j]) j = k;
+    const i = most(near(rough.top - down * 0.5), near(t[j] - down * 0.15)); if (i >= j) return null;
+    best = { i: turn(i, j), j, e: most(j, near(Math.max(rough.finish, t[j] + down))) };
+  } else for (const round of [0, 1]) {
+    if (round) { if (!best) return null; up = level((t[best.j] - t[best.i]) * 0.14); }
+    // How long the hands stay high on each side of a low point: long for a real strike, short for a bad frame in the backswing.
+    const calm = raw.map((_, i) => median(raw.slice(Math.max(0, i - 2), i + 3))), stay = (k, step) => { const s = k; while (k + step >= 0 && k + step < n && calm[k + step] > 0.3) k += step; return Math.abs(t[k] - t[s]); }, all = [];
+    for (let j = 1; j < n; j++) {
+      if (up[j] > 0.4 || up[j] > up[j - 1] || (j + 1 < n && up[j] > up[j + 1])) continue;       // a low point of the hands
+      let i = j; for (let k = j - 1; k >= 0 && up[k] > up[i] - 0.3; k--) if (up[k] > up[i]) i = k;
+      if (up[i] < 0.7) continue;                                                                   // hands never got high
+      let e = j; for (let k = j + 1; k < n && up[k] > up[e] - 0.3; k++) if (up[k] > up[e]) e = k;
+      if (up[e] < 0.6) continue;                                                                   // no follow-through
+      const top = turn(i, j); all.push({ i: top, j, e, speed: (up[top] - up[j]) / (t[j] - t[top]), stay: Math.min(stay(i, -1), stay(e, 1)) });
+    }
+    const long = Math.max(...all.map(c => c.stay)) * 0.5; best = all.filter(c => c.stay >= long).sort((a, b) => b.speed - a.speed)[0] || null;
   }
   if (!best) return null;
-  const { i, j, e } = best, move = (a, b) => dist(bs[a].hand, bs[b].hand) / T;
+  const { i, j, e } = best, move = (a, b) => dist(path[a], path[b]) / T;
   // Address: go back from the top to the last moment when shoulders and arms were still. Hands alone are not enough: from behind, they first move straight away from the camera.
   const arms = ['shL', 'shR', 'elL', 'elR', 'wrL', 'wrR'], shifted = (x, y) => arms.reduce((s, k) => s + dist(bs[x].p[k], bs[y].p[k]), 0) / 6 / T;
-  let a = null;
-  for (let k = i - 1; k > 0; k--) {
-    if (up[k] > 0.25) continue;
-    let m = k - 1; while (m > 0 && t[k] - t[m] < (t[j] - t[i]) * 0.3) m--;
-    if (shifted(k, m) < 0.045) { a = k; break; }
-  }
-  if (a != null) { const rest = a; while (a + 1 < i && shifted(a + 1, rest) < 0.05) a++; }
+  // In dark clothes the points shake even when the golfer is still, so the stillest moment decides what counts as still.
+  const wait = (t[j] - t[i]) * 0.3, still = []; for (let k = i - 1; k > 0; k--) { if (up[k] > 0.25) continue; let m = k - 1; while (m > 0 && t[k] - t[m] < wait) m--; if (t[k] - t[m] >= wait * 0.7) still.push([k, shifted(k, m)]); }
+  const least = Math.min(...still.map(q => q[1])), calm = least < 0.045 ? 0.045 : least < 0.16 ? least * 1.3 : 0; let a = still.find(q => q[1] < calm)?.[0] ?? null;
+  if (a != null) { const rest = a; while (a + 1 < i && shifted(a + 1, rest) < Math.max(0.05, least * 1.1)) a++; }
   // Impact: the hands come back to where they were at address. Without an address, use their lowest point.
   let im = j;
-  if (a != null) for (let k = i + 1; k < e && t[k] <= t[j] + (t[j] - t[i]) * 0.4; k++) if (up[k] < 0.35 && move(k, a) < move(im, a)) im = k;
+  if (a != null && rough?.hit == null) for (let k = i + 1; k < e && t[k] <= t[j] + (t[j] - t[i]) * 0.4; k++) if (up[k] < 0.35 && move(k, a) < move(im, a)) im = k;
   im = Math.max(im, j);
   // Finish: after impact, the first moment the hands are high and almost still.
   let fin = e;
@@ -234,7 +272,7 @@ function poseAt(frames, t) {
 /** Club head positions from address to just after impact, with gaps filled in relation to the hands. Points in a long gap get est: true and are drawn as a dashed line. */
 function clubTrack(rec) {
   const { frames, aspect, club } = rec.pose, m = rec.marks, fixed = rec.clubFix || []; if (!club?.length && !fixed.length) return [];
-  const hold = (m.impact - m.top) * 0.08, end = m.impact + (m.impact - m.top) * 0.35, from = m.address ?? -Infinity;
+  const hold = (m.impact - m.top) * 0.08, end = m.impact + (m.impact - m.top) * 0.12, from = m.address ?? -Infinity;
   const target = m.address != null ? Math.sign(poseAt(frames, m.address).anL[0] - poseAt(frames, m.address).anR[0]) || 1 : 1, behind = rec.angle === 'Down the line';
   const seen = [...(club || []).filter(c => c.x != null && !fixed.some(q => Math.abs(q.t - c.t) < hold)), ...fixed].filter(c => c.t >= from - 1e-3 && c.t <= end).sort((a, b) => a.t - b.t);
   const arm = c => { const h = wrist(poseAt(frames, c.t)), dx = (c.x - h[0]) * aspect, dy = c.y - h[1]; return { ...c, a: Math.atan2(dy, dx), r: Math.hypot(dx, dy) }; };
@@ -297,20 +335,22 @@ export function drawBody(g, rec, t, x, y, w, h, path = true) {
 }
 
 const font = (s, b) => `${b || 400} ${Math.round(s)}px -apple-system,system-ui,"Helvetica Neue",Arial,sans-serif`;
-const SHORT = { bend: 'Forward bend', posture: 'Bend change', hips: 'Hips to ball', knee: 'Back knee', headUp: 'Head up/down', headIn: 'Head in/out', tempo: 'Tempo', shift: 'Hip shift', sway: 'Hip sway', tilt: 'Body tilt', headSide: 'Head side', arm: 'Left arm' };
+export const SHORT = { bend: 'Forward bend', posture: 'Bend change', hips: 'Hips to ball', knee: 'Back knee', headUp: 'Head up/down', headIn: 'Head in/out', tempo: 'Tempo', shift: 'Hip shift', sway: 'Hip sway', tilt: 'Body tilt', headSide: 'Head side', arm: 'Left arm' };
 /** The panel under the video: a line with the key positions, and a tile per check. A tile follows the swing live, then holds its result in green, yellow or red. */
 export const PANEL = 0.52;      // height as a share of its width
 export function drawPanel(g, rec, res, t, x, y, w) {
-  const h = w * PANEL, m = rec.marks, pad = w * 0.03, gap = w * 0.016, now = res.live(t), box = (a, b, c, d, r, fill) => { g.fillStyle = fill; g.beginPath(); g.roundRect(a, b, c, d, r); g.fill(); };
+  const h = w * PANEL, m = rec.marks, pad = w * 0.03, gap = w * 0.016, now = t === Infinity ? {} : res.live(t), box = (a, b, c, d, r, fill) => { g.fillStyle = fill; g.beginPath(); g.roundRect(a, b, c, d, r); g.fill(); };
   g.save(); g.setLineDash([]); g.fillStyle = '#0b100e'; g.fillRect(x, y, w, h); g.textBaseline = 'middle';
   // Timeline, from address to finish.
   const marks = PHASES.filter(([k]) => m[k] != null), a = m[marks[0]?.[0]] ?? 0, b = m[marks.at(-1)?.[0]] ?? 1, L = x + pad * 1.6, R = x + w - pad * 1.6, X = s => L + (R - L) * Math.min(1, Math.max(0, (s - a) / (b - a || 1))), ty = y + h * 0.13;
   box(L, ty - w * 0.004, R - L, w * 0.008, w * 0.004, '#33413a'); box(L, ty - w * 0.004, Math.max(w * 0.008, X(t) - L), w * 0.008, w * 0.004, '#ff7a1f');
-  let last = -Infinity;
-  marks.forEach(([k, name], i) => {
-    const cx = X(m[k]), on = t >= m[k] - 1e-3; g.fillStyle = on ? '#ff7a1f' : '#5b6b63'; g.beginPath(); g.arc(cx, ty, w * 0.011, 0, 7); g.fill();
-    g.font = font(w * 0.028, on ? 700 : 500); g.fillStyle = on ? '#fff' : '#9fb0a7'; g.textAlign = 'center'; const half = g.measureText(name).width / 2, tx = Math.min(x + w - pad - half, Math.max(x + pad + half, last + half + w * 0.015, cx)); g.fillText(name, tx, ty - h * 0.075); last = tx + half;
-  });
+  const names = marks.map(([k, name]) => { const on = t >= m[k] - 1e-3; g.font = font(w * 0.028, on ? 700 : 500); return { name, on, cx: X(m[k]), half: g.measureText(name).width / 2 }; }), space = w * 0.015;
+  let edge = x + pad; for (const q of names) { q.tx = Math.max(edge + q.half, q.cx); edge = q.tx + q.half + space; }                    // keep the names apart,
+  edge = x + w - pad; for (const q of names.reverse()) { q.tx = Math.min(edge - q.half, q.tx); edge = q.tx - q.half - space; }          // and inside the panel
+  for (const { name, on, cx, tx } of names) {
+    g.fillStyle = on ? '#ff7a1f' : '#5b6b63'; g.beginPath(); g.arc(cx, ty, w * 0.011, 0, 7); g.fill();
+    g.font = font(w * 0.028, on ? 700 : 500); g.fillStyle = on ? '#fff' : '#9fb0a7'; g.textAlign = 'center'; g.fillText(name, tx, ty - h * 0.075);
+  }
   g.fillStyle = '#fff'; g.beginPath(); g.arc(X(t), ty, w * 0.016, 0, 7); g.fill();
   // Tiles, four in a row. The last one is the score.
   const tiles = [...res.checks, null], cols = 4, tw = (w - pad * 2 - gap * (cols - 1)) / cols, top = y + h * 0.215, th = (h - h * 0.215 - pad - gap) / 2, s = tw * 0.122;
@@ -342,12 +382,7 @@ export function drawReport(rec, res, stills, date) {
     g.fillStyle = '#b6c4bc'; g.font = font(32); g.fillText(`${date}, ${rec.club}, ${ANGLES[rec.angle].name.toLowerCase()}`, pad, y); y += 66;
     const sw = (inner - 32) / 3, sh = sw * 4 / 3;
     stills.forEach(([name, img], i) => { const x = pad + i * (sw + 16); if (img) g.drawImage(img, x, y, sw, sh); else { g.fillStyle = '#1d2924'; g.fillRect(x, y, sw, sh); } g.fillStyle = '#b6c4bc'; g.font = font(28); g.fillText(name, x, y + sh + 10); }); y += sh + 72;
-    g.font = font(26); g.fillStyle = '#b6c4bc'; g.fillText('Check', pad, y); g.textAlign = 'right'; g.fillText('You', 635, y); g.fillText('Good players', 850, y); g.textAlign = 'left'; y += 40;
-    for (const k of res.checks) {
-      g.fillStyle = '#2c3b34'; g.fillRect(pad, y, inner, 2); y += 16;
-      g.fillStyle = '#fff'; g.font = font(26); g.fillText(k.name, pad, y + 1); g.textAlign = 'right'; g.font = font(28, 700); g.fillText(valueText(k), 635, y); g.font = font(28); g.fillText(checkText(k), 850, y);
-      if (k.level) { g.fillStyle = LEVEL[k.level].dark; g.font = font(28, 700); g.fillText(`${LEVEL[k.level].word} ${LEVEL[k.level].mark}`, W - pad, y); } g.textAlign = 'left'; y += 44;
-    }
+    drawPanel(g, rec, res, Infinity, pad - inner * 0.03, y - 10, inner * 1.06); g.textBaseline = 'top'; g.textAlign = 'left'; y += inner * 1.06 * PANEL;
     y += 24;
     const title = t => { g.fillStyle = '#ff7a1f'; g.font = font(30, 700); g.fillText(t, pad, y); y += 44; };
     if (res.strengths.length) { title(res.strengths.length > 1 ? 'Strong points' : 'Strong point'); g.fillStyle = '#fff'; g.font = font(32); for (const k of res.strengths) y = wrap(g, `${k.name}: ${valueText(k)}`, pad, y, inner, 42); y += 24; }
