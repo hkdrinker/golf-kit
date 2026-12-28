@@ -1,5 +1,5 @@
 // Keeps the whole app on the phone. Change VERSION whenever a file changes.
-const VERSION = 'golf-kit-7';
+const VERSION = 'golf-kit-8';
 const KEEP = 'golf-kit-pose-1';   // body tracking, 24 MB: downloaded once by pose.js and kept across versions
 const FILES = ['./', 'index.html', 'style.css', 'app.js', 'trackman.js', 'coach.js', 'tracer.js', 'vault.js', 'metronome.js', 'swing.js', 'club.js', 'pose.js', 'manifest.webmanifest',
   'icon-180.png', 'icon-192.png', 'icon-512.png', 'vendor/pdf.min.mjs', 'vendor/pdf.worker.min.mjs'];

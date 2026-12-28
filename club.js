@@ -97,8 +97,29 @@ const blobs = (p, W, H, T) => {
     ...['L', 'R'].flatMap(s => [part(P('hip' + s), P('kn' + s), 0.2), part(P('kn' + s), P('an' + s), 0.14), part(P('he' + s), P('to' + s), 0.12), part(P('sh' + s), P('el' + s), 0.13), part(P('el' + s), P('wr' + s), 0.1)])];
 };
 /**
- * The club head in each frame, as {t, x, y} from 0 to 1, or without x and y where it was not seen.
- * shots: [{t, p, hand, grey}] with p and hand from 0 to 1. m has the times of address, top and impact. pause is called between frames so the screen can update.
+ * Where the ball was: a small light spot near the ground that is there before impact and gone after it. Returns {x, y} in pixels or null.
+ * pics are the frames in line with each other, hand is the hands at address and ground is the height of the feet. can(x, y) says whether a ball could be there.
+ */
+export function findBall(pics, times, W, H, m, T, hand, ground, can) {
+  const down = m.impact - m.top, some = (a, n) => a.length <= n ? a : Array.from({ length: n }, (_, i) => a[Math.round(i * (a.length - 1) / (n - 1))]), pick = f => some(pics.filter((_, i) => f(times[i])), 9);
+  const before = pick(t => t > m.address + down * 0.6 && t < m.impact - down * 0.15), after = pick(t => t > m.impact + down * 0.12); if (before.length < 4 || after.length < 3) return null;
+  const x0 = Math.max(0, Math.round(hand[0] - 2.2 * T)), x1 = Math.min(W, Math.round(hand[0] + 2.2 * T)), y0 = Math.max(0, Math.round(ground - 0.45 * T)), y1 = Math.min(H, Math.round(ground + 0.45 * T)), w = x1 - x0, h = y1 - y0; if (w < 8 || h < 8) return null;
+  const gone = new Float32Array(w * h), a = [], b = [], middle = v => { v.sort((p, q) => p - q); return v[v.length >> 1]; };
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const i = (y + y0) * W + x + x0; before.forEach((g, k) => { a[k] = g[i]; }); after.forEach((g, k) => { b[k] = g[i]; }); gone[y * w + x] = middle(a) - middle(b); }
+  const done = new Uint8Array(w * h); let best = null;
+  for (let s = 0; s < w * h; s++) {
+    if (done[s] || gone[s] < 22) continue;
+    const todo = [s]; let n = 0, sum = 0, sx = 0, sy = 0, l = w, r = 0, t = h, u = 0; done[s] = 1;
+    while (todo.length) { const i = todo.pop(), x = i % w, y = (i - x) / w; n++; sum += gone[i]; sx += x; sy += y; l = Math.min(l, x); r = Math.max(r, x); t = Math.min(t, y); u = Math.max(u, y); for (const [q, ok] of [[i - 1, x > 0], [i + 1, x < w - 1], [i - w, y > 0], [i + w, y < h - 1]]) if (ok && !done[q] && gone[q] >= 22) { done[q] = 1; todo.push(q); } }
+    const bw = r - l + 1, bh = u - t + 1, size = Math.max(bw, bh); if (n < 4 || size > 0.14 * T || Math.min(bw, bh) < 0.5 * size || n < 0.5 * bw * bh || !can(sx / n + x0, sy / n + y0)) continue;
+    const score = sum / n * Math.min(1, size / (0.04 * T)); if (!best || score > best.score) best = { x: sx / n + x0, y: sy / n + y0, score };
+  }
+  return best;
+}
+
+/**
+ * The club head in each frame, as {t, x, y} from 0 to 1, or without x and y where it was not seen. est: true means worked out, not seen.
+ * shots: [{t, p, hand, grey}] with p and hand from 0 to 1. m has the times of address, top and impact, and behind: true when filmed from behind the ball. pause is called between frames so the screen can update.
  */
 export async function followClub(shots, W, H, m, pause = () => {}) {
   if (shots.length < 8) return [];
@@ -113,22 +134,37 @@ export async function followClub(shots, W, H, m, pause = () => {}) {
     const early = shots.map((s, i) => i).filter(i => shots[i].t <= m.address + down * 0.05).map(i => look(i).ends.filter(e => e.y > feet[i] - 0.35 * T)), all = early.flat();
     for (const e of all) { const votes = early.map(l => Math.max(0, ...l.filter(q => Math.hypot(q.x - e.x, q.y - e.y) < 0.12 * T).map(q => q.score))), sum = votes.reduce((a, b) => a + b, 0); if (votes.filter(Boolean).length >= early.length * 0.4 && (!start || sum > start.sum)) start = { x: e.x, y: e.y, sum }; }
   }
-  const i0 = shots.findIndex(s => s.t >= m.address), longest = start ? Math.min(2.4 * T, 1.4 * Math.hypot(start.x - hands[Math.max(0, i0)][0], start.y - hands[Math.max(0, i0)][1])) : 2.4 * T, frames = [];
+  const i0 = shots.findIndex(s => s.t >= m.address), seen = start;
+  if (m.address != null) {
+    // Not seen, or not next to the ball: the ball shows where the club head was. Without a ball, follow the part of the shaft that is seen down to the ground.
+    const h0 = hands[Math.max(0, i0)], ground = feet[Math.max(0, i0)] + 0.05 * T, k0 = Math.max(0, i0), p = shots[k0].p, face = Math.sign(p.toL[0] + p.toR[0] - p.heL[0] - p.heR[0]) || 1, toe = Math.max(face * p.toL[0], face * p.toR[0]) * W - face * moved[k0][0];
+    const legs = [k0, shots.length - 1].flatMap(i => blobs(shots[i].p, W, H, T).map(([a, b, c, d, r]) => [a - moved[i][0], b - moved[i][1], c - moved[i][0], d - moved[i][1], r + 0.06 * T]));
+    // The ball lies clear of the feet, and in front of the toes when filmed from behind.
+    const can = (x, y) => Math.hypot(x - h0[0], y - h0[1]) > 0.8 * T && !legs.some(b => inside(x, y, b)) && (!m.behind || face * x > toe + 0.15 * T), ball = findBall(pics, shots.map(s => s.t), W, H, m, T, h0, ground, can);
+    if (ball && (!start || Math.hypot(start.x - ball.x, start.y - ball.y) > 0.4 * T)) start = { x: ball.x, y: ball.y, est: true };
+    if (!start) {
+      const drop = ground - h0[1], lines = shots.map((s, i) => i).filter(i => shots[i].t <= m.address + down * 0.05).flatMap(i => look(i).ends.map(e => [e.x - hands[i][0], e.y - hands[i][1]])).filter(([x, y]) => y > 0.15 * T && Math.abs(x) < 1.6 * y).map(([x, y]) => x / y).sort((a, b) => a - b);
+      const slope = lines.length >= 3 ? lines[lines.length >> 1] : m.behind ? 0.85 * face : 0;
+      start = { x: h0[0] + slope * drop, y: ground, est: true };
+    }
+  }
+  const longest = start ? Math.min(2.4 * T, 1.4 * Math.hypot(start.x - hands[Math.max(0, i0)][0], start.y - hands[Math.max(0, i0)][1])) : 2.4 * T, frames = [];
   for (let i = 0; i < shots.length; i++) { frames.push(look(i, longest)); if (i % 4 === 3) await pause((i + 1) / shots.length); }
   const linked = dropFixed(frames, T);
   if (start) {
     const hit = shots.reduce((b, s, i) => Math.abs(s.t - m.impact) < Math.abs(shots[b].t - m.impact) ? i : b, 0), near = e => Math.hypot(e.x - start.x, e.y - start.y);
     linked.forEach((f, i) => {
-      if (f.t <= m.address) f.ends = [{ x: start.x, y: start.y, score: 1 }];
-      else if (i === hit) { f.ends = f.ends.filter(e => near(e) < 0.7 * T); f.ends.push({ x: start.x, y: start.y, score: 0.6 }); }       // the club comes back to the ball
+      if (f.t <= m.address) f.ends = [{ x: start.x, y: start.y, score: 1, est: start.est }];
+      else if (i === hit) { f.ends = f.ends.filter(e => near(e) < 0.7 * T).map(e => ({ ...e, score: e.score + 4 })); f.ends.push({ x: start.x, y: start.y, score: 4.6, est: start.est }); }       // the club always comes back to the ball, so this frame counts most
     });
   }
-  const from = hands[Math.max(0, i0)];
+  const from = hands[Math.max(0, i0)], full = start ? Math.hypot(start.x - from[0], start.y - from[1]) : 0;
   for (const f of linked) {
     // Without a club head at address, a line that stops close to the hands is mostly a shaft whose far part is lost in the dark.
-    if (!start) f.ends = f.ends.filter(e => Math.hypot(e.x - f.hand[0], e.y - f.hand[1]) > 0.5 * T);
-    // While the hands are where they were at address, before and at impact, the club points down.
-    if (m.address != null && f.t <= m.impact && Math.hypot(f.hand[0] - from[0], f.hand[1] - from[1]) < 0.3 * T) f.ends = f.ends.filter(e => e.y > f.hand[1]);
+    if (!seen && m.address != null && f.t > m.impact + down * 0.05) f.ends = [];       // too dark near the ground to follow it past the ball
+    if (!seen) f.ends = f.ends.filter(e => Math.hypot(e.x - f.hand[0], e.y - f.hand[1]) > 0.5 * T);
+    // While the hands are where they were at address, before and at impact, the club points down and is about as long as at address.
+    if (m.address != null && f.t <= m.impact && Math.hypot(f.hand[0] - from[0], f.hand[1] - from[1]) < 0.3 * T) f.ends = f.ends.filter(e => e.y > f.hand[1] && (seen || Math.hypot(e.x - f.hand[0], e.y - f.hand[1]) > 0.75 * full));
   }
-  return linkEnds(linked, T, down).map((e, i) => e ? { t: shots[i].t, x: (e.x + moved[i][0]) / W, y: (e.y + moved[i][1]) / H } : { t: shots[i].t });
+  return linkEnds(linked, T, down).map((e, i) => e ? { t: shots[i].t, x: (e.x + moved[i][0]) / W, y: (e.y + moved[i][1]) / H, ...(e.est && { est: true }) } : { t: shots[i].t });
 }

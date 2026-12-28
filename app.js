@@ -2,7 +2,7 @@ import { METRICS, readPdf, stats, shotCount } from './trackman.js';
 import { DEFAULT_TARGETS, FIXES, analyse, buildPlan, kind, targetFor } from './coach.js';
 import { nameFor, sessionNote, roundNote, videoNote } from './vault.js';
 import { metro, start as metroStart, stop as metroStop, setVolume, clampBpm, MIN, MAX } from './metronome.js';
-import { ANGLES, LEVEL, PHASES, findPhases, closeUp, analyseSwing, checkText, valueText, drawBody, drawPanel, drawReport, steady, handAt, clubSeen } from './swing.js';
+import { ANGLES, LEVEL, PHASES, findPhases, closeUp, analyseSwing, checkText, valueText, drawBody, drawPanel, PANEL, drawReport, steady, handAt, clubSeen } from './swing.js';
 import { followClub } from './club.js';
 import { POSE_CACHE, poseReady, getPose, tracker } from './pose.js';
 import { movingSpots, findFlight, buildCurve, drawTrace } from './tracer.js';
@@ -402,7 +402,9 @@ async function videoScreen(id, alive) {
   head('Swing', 'swings');
   main.innerHTML = '';
   let tool = '', live = null, body = true;
+  const panel = document.createElement('canvas'); panel.className = 'panel'; panel.hidden = true; let shown = null;
   const paint = (g, W, H, t) => {
+    if (shown) { const w = Math.round(panel.clientWidth * Math.min(3, devicePixelRatio || 1)); if (w) { if (panel.width !== w) { panel.width = w; panel.height = Math.round(w * PANEL); } drawPanel(panel.getContext('2d'), rec, shown, t, 0, 0, w); } }
     if (rec.pose && body) drawBody(g, rec, t, 0, 0, W, H);
     g.lineWidth = Math.max(3, W * 0.006); g.lineCap = 'round'; g.font = `600 ${Math.round(W * 0.04)}px -apple-system,sans-serif`;
     for (const s of [...rec.shapes, live].filter(Boolean)) {
@@ -417,11 +419,11 @@ async function videoScreen(id, alive) {
   };
   const P = await player(rec, { onPaint: paint, alive });
   if (!P || !alive()) return;
-  const rest = document.createElement('div'); main.append(rest);
+  P.box.append(panel); const rest = document.createElement('div'); main.append(rest);
   const save = () => put('videos', rec);
   const draw = () => {
     const m = rec.marks, issues = issuesNow();
-    const res = rec.pose ? analyseSwing(rec, S.height, issues) : null, f = res?.fix?.advice;
+    const res = rec.pose ? analyseSwing(rec, S.height, issues) : null, f = res?.fix?.advice; shown = res; panel.hidden = !res; P.box.classList.toggle('read', !!res); P.fit();
     rest.innerHTML = `
     <h2>Camera angle</h2><div class="seg" role="group" aria-label="Camera angle">${Object.entries(ANGLES).map(([a, n]) => `<button data-angle="${a}" aria-pressed="${a === rec.angle}">${n.name}</button>`).join('')}</div>
     <p class="mute" style="margin-top:10px">${ANGLES[rec.angle].how}</p>
@@ -433,7 +435,7 @@ async function videoScreen(id, alive) {
     <h2>You and good players</h2>${res.checks.map(c => `<div class="cmp"><div class="grow"><b>${esc(c.name)}</b>${m[c.at] != null ? ` <button class="txt see" data-jump="${c.at}">See it</button>` : ''}<br><span class="mute">Good players ${checkText(c)}</span></div><div class="you"><b>${valueText(c)}</b>${c.level ? `<br><span class="lv ${c.level}">${LEVEL[c.level].mark} ${LEVEL[c.level].word}</span>` : ''}</div></div>`).join('')}
     <details><summary>Where the good-player ranges come from</summary>${res.checks.map(c => `<p><b>${esc(c.name)}.</b> ${c.basis}. ${esc(c.src)}.</p>`).join('')}<p>Tour data comes from 3D sensors or multi-camera systems. This app uses one phone camera, so treat small differences as normal. It does not measure hip turn, club face or club path.</p></details>
     <div class="row" style="margin-top:18px"><button class="go" id="coach">Make coach video</button><button id="report">Share report</button><button id="lines" aria-pressed="${body}">${body ? 'Hide lines' : 'Show lines'}</button></div>
-    <h2>Club head path</h2><p class="mute">${rec.pose.club ? (clubSeen(rec) < 0.6 ? 'The club head was hard to see in parts of this video, so the line is left out there. To fill a part in, use Fix club head. ' : '') + 'Blue is the backswing and orange is the downswing. If a point is wrong, pause there, tap Fix club head, then tap the club head in the video.' : 'Tap Analyse again to add the club head path to this swing.'}</p>
+    <h2>Club head path</h2><p class="mute">${rec.pose.club ? (clubSeen(rec) < 0.6 ? 'The club head was hard to see in parts of this video, so check the line. ' : '') + 'Blue is the backswing and orange is the downswing. A dashed line is worked out, not seen. If a point is wrong, pause there, tap Fix club head, then tap the club head in the video.' : 'Tap Analyse again to add the club head path to this swing.'}</p>
     ${rec.pose.club ? `<div class="row"><button id="fixclub" aria-pressed="${tool === 'club'}"${tool === 'club' ? ' class="go"' : ''}>${tool === 'club' ? 'Tap the club head' : 'Fix club head'}</button>${rec.clubFix?.length ? '<button id="undoclub">Undo last fix</button>' : ''}</div>` : ''}` : ''}
     <h2>Key positions</h2><p class="mute">${res ? 'The app found these. If one is off, tap it, move the video with the frame buttons, then tap Move here.' : 'Analyse swing finds these for you. You can also find each moment in the video and save it here.'}</p>
     ${PHASES.map(([k, n]) => `<div class="pos"><button data-phase="${k}"${m[k] != null ? '' : ' disabled'}>${n}${m[k] != null ? ` ${m[k].toFixed(2)} s` : ''}</button><button data-set="${k}">${m[k] != null ? 'Move here' : 'Set here'}</button></div>`).join('')}
@@ -506,10 +508,10 @@ async function trackSwing(rec, P) {
     if (!await scan(closeUp(rough, v.duration, P.fps), 'Measuring your swing…', 0.5, 0.88, true)) return false;
     const all = sorted(), down = rough.impact - rough.top, near = all.filter(f => f.t >= rough.start - down * 1.5 && f.t <= rough.end + down), found = findPhases(near, aspect) || rough;
     const marks = Object.fromEntries(PHASES.filter(([k]) => found[k] != null).map(([k]) => [k, found[k]]));
-    const d = marks.impact - marks.top, body = steady(near, aspect, marks), first = [...pics.values()][0];
-    const shots = body.filter(f => pics.has(f.t) && f.t >= (marks.address ?? marks.top) - d * 0.3 && f.t <= marks.impact + d * 0.35).map(f => ({ t: f.t, p: f.p, hand: handAt(f.p), grey: pics.get(f.t).grey }));
+    const d = marks.impact - marks.top, body = steady(all.filter(f => f.t >= rough.start - down * 1.5 && f.t <= Math.max(rough.end + down, (marks.finish ?? marks.impact) + 2.5)), aspect, marks), first = [...pics.values()][0];
+    const shots = body.filter(f => pics.has(f.t) && f.t >= (marks.address ?? found.start ?? marks.top) - d * 0.3 && f.t <= marks.impact + d * 0.35).map(f => ({ t: f.t, p: f.p, hand: handAt(f.p), grey: pics.get(f.t).grey }));
     w.show('Following the club head…', 0.88);
-    const club = first ? await followClub(shots, first.W, first.H, marks, async k => { w.show('', 0.88 + k * 0.1); await wait(0); }) : [];
+    const club = first ? await followClub(shots, first.W, first.H, { ...marks, behind: rec.angle === 'Down the line' }, async k => { w.show('', 0.88 + k * 0.1); await wait(0); }) : [];
     if (w.stop) return false;
     rec.pose = { aspect, frames: body.map(f => ({ t: f.t, p: Object.fromEntries(Object.entries(f.p).map(([k, q]) => [k, q.map(n => Math.round(n * 1e4) / 1e4)])) })), club }; rec.clubFix = []; rec.stills = {};
     rec.marks = marks;
@@ -534,11 +536,11 @@ async function reportFile(rec, res, name = `golf-swing-report-${rec.date}`) {
     return new File([b], `${name}.jpg`, { type: 'image/jpeg' });
   } catch (e) { console.error(e); toast('The report could not be made.'); return null; }
 }
-/** The clip with body lines and hand path, and a panel below so nothing covers the swing. */
+/** The clip with body lines, club path and head circles, and a panel below so nothing covers the swing. */
 function coachVideo(rec, P, res) {
-  const v = P.v, m = rec.marks, s = Math.min(1, 1440 / Math.max(v.videoWidth, v.videoHeight)), vw = Math.round(v.videoWidth * s), vh = Math.round(v.videoHeight * s), W = Math.max(vw, Math.round(vh * 0.5)), ph = Math.round(W * (0.09 + 0.062 * res.seen)), x = (W - vw) / 2;
+  const v = P.v, m = rec.marks, s = Math.min(1, 1440 / Math.max(v.videoWidth, v.videoHeight)), vw = Math.round(v.videoWidth * s), vh = Math.round(v.videoHeight * s), W = Math.max(vw, Math.round(vh * 0.5)), ph = Math.round(W * PANEL), x = (W - vw) / 2;
   return recordVideo(P, { name: `golf-swing-${rec.date}`, width: W, height: vh + ph, from: Math.max(0, (m.address ?? m.top) - 0.5), end: (m.finish ?? m.impact) + 1.5,
-    frame: (g, t) => { g.fillStyle = '#101815'; g.fillRect(0, 0, W, vh); g.drawImage(v, x, 0, vw, vh); drawBody(g, rec, t, x, 0, vw, vh); drawPanel(g, rec, res, t, 0, vh, W, ph); } });
+    frame: (g, t) => { g.fillStyle = '#101815'; g.fillRect(0, 0, W, vh); g.drawImage(v, x, 0, vw, vh); drawBody(g, rec, t, x, 0, vw, vh); drawPanel(g, rec, res, t, 0, vh, W); } });
 }
 
 /* ---------- shot tracer ---------- */

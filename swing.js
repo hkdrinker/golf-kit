@@ -167,7 +167,7 @@ const CHECKS = {
     TEMPO],
 };
 export const checkText = c => { const r = c.goal.map(v => c.sign && v > 0 ? `+${v.toFixed(c.dp)}` : v.toFixed(c.dp)); return `${r[0]} to ${r[1]}${c.unit === ' to 1' ? '' : c.unit}`; };
-export const valueText = c => c.value == null ? 'Not seen' : `${c.sign && c.value > 0 ? '+' : ''}${(+c.value.toFixed(c.dp) || 0).toFixed(c.dp)}${c.unit}`;
+export const valueText = c => c.value == null ? 'Not seen' : `${c.sign && +c.value.toFixed(c.dp) > 0 ? '+' : ''}${(+c.value.toFixed(c.dp) || 0).toFixed(c.dp)}${c.unit}`;
 
 /* ---------- measure ---------- */
 /** Body at a moment: the middle value of the nearest tracked frames, so one bad frame does not decide a number. */
@@ -182,27 +182,28 @@ function at(bs, t) {
 /** All results for one swing video. height is in cm. */
 export function analyseSwing(rec, height, issues = []) {
   const { frames, aspect } = rec.pose, m = rec.marks, bs = frames.map(f => body(f, aspect));
-  const A = at(bs, m.address), top = at(bs, m.top), I = at(bs, m.impact), dtl = rec.angle === 'Down the line', v = {}, notes = [];
+  const A = at(bs, m.address), top = at(bs, m.top), I = at(bs, m.impact), dtl = rec.angle === 'Down the line', v = {}, notes = []; let now = () => ({});       // now gives every measurement at one moment
   const deg = Math.PI / 180, down = m.impact - m.top;
   if (A) {
     const p = A.p, leg = (dist(p.hipL, p.knL) + dist(p.knL, p.anL) + dist(p.hipR, p.knR) + dist(p.knR, p.anR)) / 2, tor = dist(A.hip, A.sh);
     // Ankle to hip to shoulder is about 78% of a person's height (Winter, body segment lengths). From the front, the bent torso looks shorter.
     const cm = height ? height * (dtl ? 0.78 : 0.73) / (leg + tor) : null;
-    const swing = bs.filter(b => b.t >= m.address && b.t <= m.impact), most = f => swing.map(f).reduce((a, b) => Math.abs(b) > Math.abs(a) ? b : a, 0);
-    if (cm && I) v.headUp = most(b => (A.head[1] - b.head[1]) * cm);
+    const swing = bs.filter(b => b.t >= m.address && b.t <= m.impact), most = k => cm ? swing.map(b => now(b)[k]).reduce((a, b) => Math.abs(b) > Math.abs(a) ? b : a, 0) : null;
     const wide = Math.abs(p.shL[0] - p.shR[0]) / tor;
     if (dtl ? wide > 0.75 : wide < 0.4) notes.push(`This looks filmed from the other angle. Check that “${ANGLES[rec.angle].name}” is right.`);
     if (dtl) {
-      const face = Math.sign(p.toL[0] + p.toR[0] - p.heL[0] - p.heR[0]) || 1, lean = b => Math.atan2((b.sh[0] - b.hip[0]) * face, b.hip[1] - b.sh[1]) / deg;
-      v.bend = lean(A);
-      if (I) { v.posture = lean(I) - lean(A); if (cm) { v.hips = (I.hip[0] - A.hip[0]) * face * cm; v.headIn = most(b => (b.head[0] - A.head[0]) * face * cm); } }
-      if (top) v.knee = bent(p.hipR, p.knR, p.anR) - bent(top.p.hipR, top.p.knR, top.p.anR);
+      const face = Math.sign(p.toL[0] + p.toR[0] - p.heL[0] - p.heR[0]) || 1, lean = b => Math.atan2((b.sh[0] - b.hip[0]) * face, b.hip[1] - b.sh[1]) / deg, knee = b => bent(b.p.hipR, b.p.knR, b.p.anR);
+      now = b => ({ bend: lean(b), posture: lean(b) - lean(A), knee: knee(A) - knee(b), ...(cm && { headUp: (A.head[1] - b.head[1]) * cm, hips: (b.hip[0] - A.hip[0]) * face * cm, headIn: (b.head[0] - A.head[0]) * face * cm }) });
+      v.bend = now(A).bend;
+      if (I) { v.posture = now(I).posture; v.hips = now(I).hips; v.headIn = most('headIn'); }
+      if (top) v.knee = now(top).knee;
     } else {
       const target = Math.sign(p.anL[0] - p.anR[0]) || 1, x = (b, k) => (b[k][0] - A[k][0]) * target * cm;
-      if (cm && I) { v.shift = x(I, 'hip'); v.headSide = most(b => x(b, 'head')); }
-      if (cm && top) { v.sway = Math.max(0, ...bs.filter(b => b.t >= m.address && b.t <= m.top).map(b => -x(b, 'hip'))); }
-      if (I) v.tilt = Math.atan2((I.hip[0] - I.sh[0]) * target, I.hip[1] - I.sh[1]) / deg;
+      now = b => ({ tilt: Math.atan2((b.hip[0] - b.sh[0]) * target, b.hip[1] - b.sh[1]) / deg, arm: bent(b.p.shL, b.p.elL, b.p.wrL), ...(cm && { headUp: (A.head[1] - b.head[1]) * cm, shift: x(b, 'hip'), sway: Math.max(0, -x(b, 'hip')), headSide: x(b, 'head') }) });
+      if (I) { v.shift = now(I).shift; v.headSide = most('headSide'); v.tilt = now(I).tilt; }
+      if (cm && top) v.sway = Math.max(0, ...bs.filter(b => b.t >= m.address && b.t <= m.top).map(b => now(b).sway));
     }
+    if (I) v.headUp = most('headUp');
     if (m.address < m.top && down > 0) v.tempo = (m.top - m.address) / down;
   } else notes.push('Address was not found. Pause the video just before the club moves and set Address below.');
   if (!dtl && top) v.arm = bent(top.p.shL, top.p.elL, top.p.wrL);
@@ -217,7 +218,7 @@ export function analyseSwing(rec, height, issues = []) {
     return { ...c, goal, value, level, advice, link, rank: off && advice ? c.w * (level === 'work' ? 2 : 1) + (link ? 2 : 0) : 0 };
   });
   const seen = checks.filter(c => c.level), good = seen.filter(c => c.level === 'good').sort((a, b) => b.w - a.w);
-  return { checks, notes, strengths: good.slice(0, 2), fix: checks.filter(c => c.rank).sort((a, b) => b.rank - a.rank)[0] || null, good: good.length, seen: seen.length };
+  return { checks, notes, strengths: good.slice(0, 2), fix: checks.filter(c => c.rank).sort((a, b) => b.rank - a.rank)[0] || null, good: good.length, seen: seen.length, live: t => now(at(bs, t)) };
 }
 
 /* ---------- drawing ---------- */
@@ -230,50 +231,61 @@ function poseAt(frames, t) {
   for (const k in b.p) p[k] = [0, 1, 2].map(j => a.p[k][j] + (b.p[k][j] - a.p[k][j]) * u);
   return p;
 }
-/** Club head positions with short gaps filled. A gap is filled around the hands, because that is how a club moves. After a long gap the point gets cut: true, and the line is left out there. */
+/** Club head positions from address to just after impact, with gaps filled in relation to the hands. Points in a long gap get est: true and are drawn as a dashed line. */
 function clubTrack(rec) {
   const { frames, aspect, club } = rec.pose, m = rec.marks, fixed = rec.clubFix || []; if (!club?.length && !fixed.length) return [];
-  const hold = (m.impact - m.top) * 0.08, end = m.impact + (m.impact - m.top) * 0.35, from = m.address ?? m.top;
+  const hold = (m.impact - m.top) * 0.08, end = m.impact + (m.impact - m.top) * 0.35, from = m.address ?? -Infinity;
+  const target = m.address != null ? Math.sign(poseAt(frames, m.address).anL[0] - poseAt(frames, m.address).anR[0]) || 1 : 1, behind = rec.angle === 'Down the line';
   const seen = [...(club || []).filter(c => c.x != null && !fixed.some(q => Math.abs(q.t - c.t) < hold)), ...fixed].filter(c => c.t >= from - 1e-3 && c.t <= end).sort((a, b) => a.t - b.t);
   const arm = c => { const h = wrist(poseAt(frames, c.t)), dx = (c.x - h[0]) * aspect, dy = c.y - h[1]; return { ...c, a: Math.atan2(dy, dx), r: Math.hypot(dx, dy) }; };
   const pts = seen.map(arm), out = [], gap = (m.impact - m.top) * 0.06;
   pts.forEach((c, i) => {
     const b = pts[i - 1];
-    let turn = b ? c.a - b.a : 0; turn = Math.atan2(Math.sin(turn), Math.cos(turn));
-    const tapped = b && (b.fixed || c.fixed), cut = b && (Math.abs(turn) > (tapped ? 2.8 : 2.1) || c.t - b.t > (m.impact - m.top) * (tapped ? 1 : c.t > m.top ? 0.3 : 0.6));
-    if (b && !cut && c.t - b.t > gap) { const n = Math.min(12, Math.ceil((c.t - b.t) / gap));
-      for (let k = 1; k < n; k++) { const u = k / n, t = b.t + (c.t - b.t) * u, h = wrist(poseAt(frames, t)), a = b.a + turn * u, r = b.r + (c.r - b.r) * u; out.push({ t, x: h[0] + Math.cos(a) * r / aspect, y: h[1] + Math.sin(a) * r, guess: true }); } }
-    out.push(cut ? { ...c, cut } : c);
+    if (b && c.t - b.t > gap) {
+      let turn = c.a - b.a; turn = Math.atan2(Math.sin(turn), Math.cos(turn));
+      if (!behind && Math.abs(turn) > 1.6) { const way = target * (c.t <= m.top ? 1 : -1); if (turn * way < 0) turn += way * 2 * Math.PI; }       // from the front the club goes round in a known direction
+      const est = c.t - b.t > (m.impact - m.top) * (c.t > m.top ? 0.2 : 0.35) || b.est || c.est, n = Math.min(24, Math.ceil((c.t - b.t) / gap));
+      for (let k = 1; k < n; k++) {
+        const u = k / n, t = b.t + (c.t - b.t) * u, h = wrist(poseAt(frames, t)), a = b.a + turn * u, r = b.r + (c.r - b.r) * u;
+        // From behind, the club swings past the camera and looks short in between, so it goes straight across. From the front it goes round.
+        const [dx, dy] = behind ? [Math.cos(b.a) * b.r * (1 - u) + Math.cos(c.a) * c.r * u, Math.sin(b.a) * b.r * (1 - u) + Math.sin(c.a) * c.r * u] : [Math.cos(a) * r, Math.sin(a) * r];
+        out.push({ t, x: h[0] + dx / aspect, y: h[1] + dy, est });
+      }
+    }
+    out.push(c);
   });
-  return out.map((c, i, a) => c.fixed || c.cut || !i || i === a.length - 1 || a[i + 1].cut ? c : { ...c, x: (a[i - 1].x + 2 * c.x + a[i + 1].x) / 4, y: (a[i - 1].y + 2 * c.y + a[i + 1].y) / 4 });
+  return out.map((c, i, a) => c.fixed || !i || i === a.length - 1 ? c : { ...c, x: (a[i - 1].x + 2 * c.x + a[i + 1].x) / 4, y: (a[i - 1].y + 2 * c.y + a[i + 1].y) / 4 });
 }
 /** Share of the swing in which the club head was really seen. */
-export const clubSeen = rec => { const c = (rec.pose?.club || []).filter(q => q.t >= (rec.marks.address ?? rec.marks.top) && q.t <= rec.marks.impact); return c.length ? c.filter(q => q.x != null).length / c.length : 0; };
+export const clubSeen = rec => { const c = (rec.pose?.club || []).filter(q => q.t >= (rec.marks.address ?? rec.marks.top) && q.t <= rec.marks.impact); return c.length ? c.filter(q => q.x != null && !q.est).length / c.length : 0; };
 function drawClub(g, rec, t, P, lw) {
-  const all = clubTrack(rec), pts = all.filter(c => c.t <= t + 1e-3); if (pts.length < 2) return;
+  const all = clubTrack(rec), pts = all.filter((c, i) => !i || c.t <= t + 1e-3); if (all.length < 2) return;
   const m = rec.marks;
   for (const [from, to, colour] of [[-Infinity, m.top, '#4db8ff'], [m.top, Infinity, '#ff7a1f']]) {
-    const parts = []; for (const c of pts) if (c.t >= from && c.t <= to) { if (c.cut || !parts.length) parts.push([]); parts.at(-1).push(c); }
-    for (const part of parts) if (part.length > 1) for (const [c, k] of [['#0008', 3], [colour, 1.7]]) {
-      g.strokeStyle = c; g.lineWidth = lw * k; g.beginPath(); g.moveTo(...P([part[0].x, part[0].y]));
+    const span = pts.filter(c => c.t >= from && c.t <= to), parts = [];
+    for (let i = 1; i < span.length; i++) { const est = !!(span[i].est || span[i - 1].est); if (parts.at(-1)?.est !== est) parts.push({ est, pts: [span[i - 1]] }); parts.at(-1).pts.push(span[i]); }
+    for (const { est, pts: part } of parts) for (const [c, k] of est ? [[colour, 1.2]] : [['#0008', 3], [colour, 1.7]]) {
+      g.setLineDash(est ? [lw * 2.5, lw * 2.5] : []); g.strokeStyle = c; g.lineWidth = lw * k; g.beginPath(); g.moveTo(...P([part[0].x, part[0].y]));
       for (let i = 1; i < part.length - 1; i++) g.quadraticCurveTo(...P([part[i].x, part[i].y]), ...P([(part[i].x + part[i + 1].x) / 2, (part[i].y + part[i + 1].y) / 2]));
       g.lineTo(...P([part.at(-1).x, part.at(-1).y])); g.stroke();
     }
+    g.setLineDash([]);
   }
-  if (t <= all.at(-1).t && !(all[pts.length]?.cut && t - pts.at(-1).t > (m.impact - m.top) * 0.08)) { const c = pts.at(-1); g.fillStyle = c.t <= m.top ? '#4db8ff' : '#ff7a1f'; g.strokeStyle = '#fff'; g.lineWidth = lw; g.beginPath(); g.arc(...P([c.x, c.y]), lw * 2.6, 0, 7); g.fill(); g.stroke(); }
+  if (t <= all.at(-1).t) { const c = pts.at(-1); g.fillStyle = c.t <= m.top ? '#4db8ff' : '#ff7a1f'; g.strokeStyle = '#fff'; g.lineWidth = lw; g.beginPath(); g.arc(...P([c.x, c.y]), lw * 2.6, 0, 7); g.fill(); g.stroke(); }
 }
-/** From address to impact: a dashed ring where the head started, and a solid ring where it is now. */
-function drawHead(g, rec, t, p, P, lw, h) {
-  const { frames, aspect } = rec.pose, m = rec.marks; if (m.address == null || t < m.address - 1e-3 || t > m.impact + 1e-3) return;
-  const T = dist(...[mid(p.hipL, p.hipR), mid(p.shL, p.shR)].map(q => [q[0] * aspect, q[1]])), a = poseAt(frames, m.address), s = mid(a.earL, a.earR), n = mid(p.earL, p.earR), r = T * 0.3 * h;
-  const far = Math.hypot((n[0] - s[0]) * aspect, n[1] - s[1]) / T;
-  for (const [q, colour, dash] of [[s, '#ffffff', [lw * 3, lw * 2.5]], [n, far < 0.17 ? '#5fd38d' : far < 0.26 ? '#ffc94d' : '#ff8a7a', []]]) { g.setLineDash(dash); g.strokeStyle = colour; g.lineWidth = lw * 1.2; g.beginPath(); g.arc(...P(q), r, 0, 7); g.stroke(); }
-  g.setLineDash([]);
+/** Head circles: white where the head was at address, for the whole video, and blue where it was at impact, from impact on. */
+function drawHead(g, rec, t, P, lw, h) {
+  const { frames, aspect } = rec.pose, m = rec.marks; if (!frames.length || m.address == null) return;
+  const a = poseAt(frames, m.address), T = dist(...[mid(a.hipL, a.hipR), mid(a.shL, a.shR)].map(q => [q[0] * aspect, q[1]])), r = T * 0.32 * h;
+  const ring = (at, colour) => { const p = poseAt(frames, at); for (const [c, k] of [['#0009', 2.4], [colour, 1.4]]) { g.strokeStyle = c; g.lineWidth = lw * k; g.beginPath(); g.arc(...P(mid(p.earL, p.earR)), r, 0, 7); g.stroke(); } };
+  ring(m.address, '#ffffff'); if (m.impact != null && t >= m.impact - 1e-3) ring(m.impact, '#2f9bff');
 }
 /** Lines on the body, a dot on each joint, the path of the club head so far, and head movement. (x, y, w, h) is where the video sits on the canvas. */
 export function drawBody(g, rec, t, x, y, w, h, path = true) {
-  const { frames } = rec.pose; if (!frames.length || t < frames[0].t - 0.1 || t > frames.at(-1).t + 0.1) return;      // only the swing itself is tracked
-  const p = poseAt(frames, t), P = q => [x + q[0] * w, y + q[1] * h], lw = Math.max(2, h * 0.0045);
+  const { frames } = rec.pose, P = q => [x + q[0] * w, y + q[1] * h], lw = Math.max(2, h * 0.0045);
+  if (path) { g.save(); drawHead(g, rec, t, P, lw, h); g.restore(); }
+  if (!frames.length || t < frames[0].t - 0.1 || t > frames.at(-1).t + 0.1) return;      // only the swing itself is tracked
+  const p = poseAt(frames, t);
   const line = pts => { for (const [c, k] of [['#0009', 2], ['#ffffff', 1]]) { g.strokeStyle = c; g.lineWidth = lw * k; g.beginPath(); pts.forEach((q, i) => i ? g.lineTo(...P(q)) : g.moveTo(...P(q))); g.stroke(); } };
   g.save(); g.lineCap = g.lineJoin = 'round';
   if (path) drawClub(g, rec, t, P, lw);
@@ -281,25 +293,38 @@ export function drawBody(g, rec, t, x, y, w, h, path = true) {
   for (const [a, b] of BONES) if (seen(a) && seen(b)) line([p[a], p[b]]);
   line([mid(p.hipL, p.hipR), mid(p.shL, p.shR), mid(p.earL, p.earR)]);
   for (const k in p) if (seen(k) && !/nose|ear|he|to/.test(k)) { g.fillStyle = '#ffe14a'; g.strokeStyle = '#0009'; g.lineWidth = lw * 0.6; g.beginPath(); g.arc(...P(p[k]), lw * 1.5, 0, 7); g.fill(); g.stroke(); }
-  if (path) drawHead(g, rec, t, p, P, lw, h);
   g.restore();
 }
 
 const font = (s, b) => `${b || 400} ${Math.round(s)}px -apple-system,system-ui,"Helvetica Neue",Arial,sans-serif`;
-/** The dark panel under the coach video. Each check lights up when the swing reaches it. */
-export function drawPanel(g, rec, res, t, x, y, w, h) {
-  const list = res.checks.filter(c => c.level), row = h / (list.length + 1.5), s = Math.min(row * 0.56, w * 0.038), pad = w * 0.045;
-  g.fillStyle = '#101815'; g.fillRect(x, y, w, h); g.textBaseline = 'middle';
-  g.fillStyle = '#fff'; g.textAlign = 'left'; g.font = font(s * 1.05, 700); g.fillText(`${rec.club} swing, ${ANGLES[rec.angle].name.toLowerCase()}`, x + pad, y + row * 0.75);
-  const done = t >= (rec.marks.finish ?? rec.marks.impact);
-  if (done) { g.textAlign = 'right'; g.fillText(`${res.good} of ${res.seen} good`, x + w - pad, y + row * 0.75); }
-  list.forEach((c, i) => {
-    const cy = y + row * (i + 1.75), on = t >= rec.marks[c.at];
-    g.textAlign = 'left'; g.font = font(s, 500); g.fillStyle = on ? '#fff' : '#7f8f87'; g.fillText(c.name, x + pad, cy);
-    if (!on) return;
-    g.textAlign = 'right'; g.font = font(s, 700); g.fillStyle = '#fff'; g.fillText(valueText(c), x + w - pad - s * 1.7, cy);
-    g.fillStyle = LEVEL[c.level].dark; g.fillText(LEVEL[c.level].mark, x + w - pad, cy);
+const SHORT = { bend: 'Forward bend', posture: 'Bend change', hips: 'Hips to ball', knee: 'Back knee', headUp: 'Head up/down', headIn: 'Head in/out', tempo: 'Tempo', shift: 'Hip shift', sway: 'Hip sway', tilt: 'Body tilt', headSide: 'Head side', arm: 'Left arm' };
+/** The panel under the video: a line with the key positions, and a tile per check. A tile follows the swing live, then holds its result in green, yellow or red. */
+export const PANEL = 0.52;      // height as a share of its width
+export function drawPanel(g, rec, res, t, x, y, w) {
+  const h = w * PANEL, m = rec.marks, pad = w * 0.03, gap = w * 0.016, now = res.live(t), box = (a, b, c, d, r, fill) => { g.fillStyle = fill; g.beginPath(); g.roundRect(a, b, c, d, r); g.fill(); };
+  g.save(); g.setLineDash([]); g.fillStyle = '#0b100e'; g.fillRect(x, y, w, h); g.textBaseline = 'middle';
+  // Timeline, from address to finish.
+  const marks = PHASES.filter(([k]) => m[k] != null), a = m[marks[0]?.[0]] ?? 0, b = m[marks.at(-1)?.[0]] ?? 1, L = x + pad * 1.6, R = x + w - pad * 1.6, X = s => L + (R - L) * Math.min(1, Math.max(0, (s - a) / (b - a || 1))), ty = y + h * 0.13;
+  box(L, ty - w * 0.004, R - L, w * 0.008, w * 0.004, '#33413a'); box(L, ty - w * 0.004, Math.max(w * 0.008, X(t) - L), w * 0.008, w * 0.004, '#ff7a1f');
+  let last = -Infinity;
+  marks.forEach(([k, name], i) => {
+    const cx = X(m[k]), on = t >= m[k] - 1e-3; g.fillStyle = on ? '#ff7a1f' : '#5b6b63'; g.beginPath(); g.arc(cx, ty, w * 0.011, 0, 7); g.fill();
+    g.font = font(w * 0.028, on ? 700 : 500); g.fillStyle = on ? '#fff' : '#9fb0a7'; g.textAlign = 'center'; const half = g.measureText(name).width / 2, tx = Math.min(x + w - pad - half, Math.max(x + pad + half, last + half + w * 0.015, cx)); g.fillText(name, tx, ty - h * 0.075); last = tx + half;
   });
+  g.fillStyle = '#fff'; g.beginPath(); g.arc(X(t), ty, w * 0.016, 0, 7); g.fill();
+  // Tiles, four in a row. The last one is the score.
+  const tiles = [...res.checks, null], cols = 4, tw = (w - pad * 2 - gap * (cols - 1)) / cols, top = y + h * 0.215, th = (h - h * 0.215 - pad - gap) / 2, s = tw * 0.122;
+  tiles.forEach((c, i) => {
+    const tx = x + pad + (i % cols) * (tw + gap), yy = top + Math.floor(i / cols) * (th + gap), held = c ? m[c.at] != null && t >= m[c.at] - 1e-3 : t >= (m.finish ?? m.impact) - 1e-3;
+    const colour = c && held && c.level ? LEVEL[c.level].dark : '#ffffff', value = c ? (held ? c.value : now[c.id]) ?? null : null;
+    box(tx, yy, tw, th, tw * 0.07, '#18211d'); if (c && held && c.level) { g.strokeStyle = colour; g.lineWidth = Math.max(1, w * 0.0025); g.beginPath(); g.roundRect(tx, yy, tw, th, tw * 0.07); g.stroke(); }
+    const text = (str, px, py, size, weight, fill, align = 'left') => { g.font = font(size, weight); g.fillStyle = fill; g.textAlign = align; g.fillText(str, px, py); };
+    text(c ? SHORT[c.id] : 'Checks good', tx + tw / 2, yy + th * 0.17, s, 600, '#d5e0da', 'center');
+    text(c ? (value == null ? '–' : valueText({ ...c, value }).replace(' to 1', ':1')) : held ? `${res.good} of ${res.seen}` : '–', tx + tw / 2, yy + th * 0.48, s * 1.9, 750, value == null && c ? '#7f8f87' : colour, 'center');
+    if (c) text(held && c.level ? `${LEVEL[c.level].mark} ${LEVEL[c.level].word}` : value == null ? '' : 'Live', tx + tw / 2, yy + th * 0.72, s * 0.95, 700, held && c.level ? colour : '#9fb0a7', 'center');
+    if (c) text(checkText(c), tx + tw / 2, yy + th * 0.89, s * 0.95, 500, '#b9c8c0', 'center');
+  });
+  g.restore();
 }
 
 function wrap(g, text, x, y, w, lh) {
