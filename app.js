@@ -1,8 +1,9 @@
 import { METRICS, readPdf, stats, shotCount } from './trackman.js';
-import { DEFAULT_TARGETS, FIXES, CHECKS, analyse, buildPlan, fixFirst, kind, targetFor } from './coach.js';
+import { DEFAULT_TARGETS, FIXES, analyse, buildPlan, kind, targetFor } from './coach.js';
 import { nameFor, sessionNote, roundNote, videoNote } from './vault.js';
 import { metro, start as metroStart, stop as metroStop, setVolume, clampBpm, MIN, MAX } from './metronome.js';
-import { ANGLES, LEVEL, PHASES, findPhases, closeUp, analyseSwing, checkText, valueText, drawBody, drawPanel, drawReport } from './swing.js';
+import { ANGLES, LEVEL, PHASES, findPhases, closeUp, analyseSwing, checkText, valueText, drawBody, drawPanel, drawReport, steady, handAt, clubSeen } from './swing.js';
+import { followClub } from './club.js';
 import { POSE_CACHE, poseReady, getPose, tracker } from './pose.js';
 import { movingSpots, findFlight, buildCurve, drawTrace } from './tracer.js';
 
@@ -267,7 +268,7 @@ function libraryScreen(type) {
   <div id="busy" hidden><p class="mute" style="margin:12px 0 6px">Saving to this phone…</p></div>
   ${list.length ? `<div class="lib">${list.map(v => `<a href="#${swing ? 'video' : 'trace'}/${v.id}"><span class="th" style="${v.thumb ? `background-image:url(${v.thumb})` : ''}"></span><b>${esc(v.club)}${swing ? ', ' + esc(ANGLES[v.angle].name.toLowerCase()) : ''}</b><span class="mute">${fd(v.date)}${swing && v.pose ? ', analysed' : ''}${!swing && v.trace?.saved ? ', traced' : ''}</span></a>`).join('')}</div>` : ''}
   <div class="empty"><h3>${swing ? 'How to film a swing' : 'How to film a shot'}</h3><p style="margin-top:6px">${swing
-    ? 'Use the iPhone Camera app in Slo-mo. Put the phone on a tripod at hand height, with your whole body and the club in view. Stand it behind the ball looking at the target, or facing the ball looking at your chest. You choose which one after adding the video.'
+    ? 'Film with the iPhone Camera app in Slo-mo first, then tap Add swing videos and choose Photo Library. Do not use Take Video in that menu: iPhone only films at normal speed there. Put the phone on a tripod at hand height, with your whole body and the club in view. Stand it behind the ball looking at the target, or facing the ball looking at your chest. You choose which one after adding the video.'
     : 'Use the normal Video mode at 60 frames a second, on a tripod that does not move. Stand the phone behind the ball, looking at the target, with plenty of sky in view. Use a white ball. Keep filming until the ball lands.'}</p></div>`;
   $('#add').onchange = async e => {
     const files = [...e.target.files]; if (!files.length) return;
@@ -286,7 +287,7 @@ async function saveVideo(file, type) {
   const thumb = await makeThumb(file);
   await tx(['videos', 'files'], 'readwrite', t => {
     t.objectStore('files').put({ id, blob: file, name: file.name || 'video.mov' });
-    t.objectStore('videos').put({ id, type, date, club: '7i', angle: 'Down the line', note: '', marks: {}, shapes: [], checks: {}, trace: {}, thumb });
+    t.objectStore('videos').put({ id, type, date, club: '7i', angle: 'Down the line', note: '', marks: {}, shapes: [], trace: {}, thumb });
   });
   return id;
 }
@@ -419,7 +420,7 @@ async function videoScreen(id, alive) {
   const rest = document.createElement('div'); main.append(rest);
   const save = () => put('videos', rec);
   const draw = () => {
-    const m = rec.marks, issues = issuesNow(), list = CHECKS[rec.angle], done = list.filter(c => rec.checks[c.id]).length, first = fixFirst(rec.angle, rec.checks, issues);
+    const m = rec.marks, issues = issuesNow();
     const res = rec.pose ? analyseSwing(rec, S.height, issues) : null, f = res?.fix?.advice;
     rest.innerHTML = `
     <h2>Camera angle</h2><div class="seg" role="group" aria-label="Camera angle">${Object.entries(ANGLES).map(([a, n]) => `<button data-angle="${a}" aria-pressed="${a === rec.angle}">${n.name}</button>`).join('')}</div>
@@ -431,15 +432,14 @@ async function videoScreen(id, alive) {
     ${res.strengths.length ? `<h2>Strong points</h2><p>${res.strengths.map(c => `${esc(c.name)}: ${valueText(c)}`).join('<br>')}</p>` : ''}
     <h2>You and good players</h2>${res.checks.map(c => `<div class="cmp"><div class="grow"><b>${esc(c.name)}</b>${m[c.at] != null ? ` <button class="txt see" data-jump="${c.at}">See it</button>` : ''}<br><span class="mute">Good players ${checkText(c)}</span></div><div class="you"><b>${valueText(c)}</b>${c.level ? `<br><span class="lv ${c.level}">${LEVEL[c.level].mark} ${LEVEL[c.level].word}</span>` : ''}</div></div>`).join('')}
     <details><summary>Where the good-player ranges come from</summary>${res.checks.map(c => `<p><b>${esc(c.name)}.</b> ${c.basis}. ${esc(c.src)}.</p>`).join('')}<p>Tour data comes from 3D sensors or multi-camera systems. This app uses one phone camera, so treat small differences as normal. It does not measure hip turn, club face or club path.</p></details>
-    <div class="row" style="margin-top:18px"><button class="go" id="coach">Make coach video</button><button id="report">Share report</button><button id="lines" aria-pressed="${body}">${body ? 'Hide lines' : 'Show lines'}</button></div>` : ''}
+    <div class="row" style="margin-top:18px"><button class="go" id="coach">Make coach video</button><button id="report">Share report</button><button id="lines" aria-pressed="${body}">${body ? 'Hide lines' : 'Show lines'}</button></div>
+    <h2>Club head path</h2><p class="mute">${rec.pose.club ? (clubSeen(rec) < 0.6 ? 'The club head was hard to see in this video, so check the path. ' : '') + 'Blue is the backswing and orange is the downswing. If a point is wrong, pause there, tap Fix club head, then tap the club head in the video.' : 'Tap Analyse again to add the club head path to this swing.'}</p>
+    ${rec.pose.club ? `<div class="row"><button id="fixclub" aria-pressed="${tool === 'club'}"${tool === 'club' ? ' class="go"' : ''}>${tool === 'club' ? 'Tap the club head' : 'Fix club head'}</button>${rec.clubFix?.length ? '<button id="undoclub">Undo last fix</button>' : ''}</div>` : ''}` : ''}
     <h2>Key positions</h2><p class="mute">${res ? 'The app found these. If one is off, tap it, move the video with the frame buttons, then tap Move here.' : 'Analyse swing finds these for you. You can also find each moment in the video and save it here.'}</p>
     ${PHASES.map(([k, n]) => `<div class="pos"><button data-phase="${k}"${m[k] != null ? '' : ' disabled'}>${n}${m[k] != null ? ` ${m[k].toFixed(2)} s` : ''}</button><button data-set="${k}">${m[k] != null ? 'Move here' : 'Set here'}</button></div>`).join('')}
     ${Object.keys(m).length ? '<button class="txt" id="clearmarks">Clear positions</button>' : ''}
     <p class="mute">Tempo is only right if the whole clip runs at one speed.</p>
-    <h2>Draw</h2><div class="row"><button data-tool="line" aria-pressed="${tool === 'line'}"${tool === 'line' ? ' class="go"' : ''}>Line</button><button data-tool="circle" aria-pressed="${tool === 'circle'}"${tool === 'circle' ? ' class="go"' : ''}>Circle</button><button id="undo"${rec.shapes.length ? '' : ' disabled'}>Undo</button></div><p class="mute" style="margin-top:8px">${tool ? `Drag on the video to draw a ${tool}.` : 'Lines show their angle from vertical.'}</p>
-    <h2>Check by eye</h2><p class="mute">For things the camera tracking cannot judge, such as grip, aim and club position. Watch the video and answer each one.</p>
-    ${list.map(c => `<div class="q"><p>${esc(c.q)}${m[c.at] != null ? ` <button class="txt see" data-jump="${c.at}">See it</button>` : ''}</p><div class="seg" role="group">${[['ok', 'Yes'], ['work', 'No'], ['na', 'Can’t tell']].map(([k, n]) => `<button data-q="${c.id}" data-v="${k}" aria-pressed="${rec.checks[c.id] === k}">${n}</button>`).join('')}</div></div>`).join('')}
-    ${first ? `<div class="empty"><h3>From your answers: ${esc(first.fix)}</h3><p style="margin-top:6px">${esc(first.how)}</p></div>` : done === list.length ? `<div class="empty"><h3>From your answers: ${list.some(c => rec.checks[c.id] === 'ok') ? 'nothing stands out' : 'not enough to go on'}</h3></div>` : ''}
+    <h2>Draw</h2><div class="row"><button data-tool="line" aria-pressed="${tool === 'line'}"${tool === 'line' ? ' class="go"' : ''}>Line</button><button data-tool="circle" aria-pressed="${tool === 'circle'}"${tool === 'circle' ? ' class="go"' : ''}>Circle</button><button id="undo"${rec.shapes.length ? '' : ' disabled'}>Undo</button></div><p class="mute" style="margin-top:8px">${tool && tool !== 'club' ? `Drag on the video to draw a ${tool}.` : 'Lines show their angle from vertical.'}</p>
     ${videoFooter(rec, false)}`;
     wireFooter(rec, P, 'swings');
     $('#s-club').onchange = e => { rec.club = e.target.value; save(); draw(); };
@@ -448,6 +448,8 @@ async function videoScreen(id, alive) {
     if (res) {
       $('#coach').onclick = () => coachVideo(rec, P, res);
       $('#report').onclick = async () => { const f = await reportFile(rec, res); if (f) shareFile(f); };
+      if ($('#fixclub')) $('#fixclub').onclick = () => { tool = tool === 'club' ? '' : 'club'; body = true; P.pause(); draw(); if (tool) scrollTo({ top: 0, behavior: 'smooth' }); };
+      if ($('#undoclub')) $('#undoclub').onclick = () => { rec.clubFix.pop(); save(); P.paint(); draw(); };
       $('#lines').onclick = () => { body = !body; P.paint(); draw(); };
     }
     P.stage.classList.toggle('view', !tool);
@@ -458,16 +460,22 @@ async function videoScreen(id, alive) {
       const k = b.dataset.set, t = P.v.currentTime, order = PHASES.map(x => x[0]), i = order.indexOf(k);
       if (order.some((o, j) => m[o] != null && (j < i && m[o] >= t || j > i && m[o] <= t))) return toast('The positions must run in order: address, top, impact, finish.');
       m[k] = t; P.pause();
-      if (rec.pose) { try { await poseHere(rec, P); if (rec.stills) rec.stills[k] = still(rec, P, t); } catch (e) { console.error(e); } }
+      if (rec.pose && rec.stills) rec.stills[k] = still(rec, P, t);
       await save(); if (alive()) draw();
     });
     if ($('#clearmarks')) $('#clearmarks').onclick = () => { rec.marks = {}; save(); draw(); };
     rest.querySelectorAll('[data-jump]').forEach(b => b.onclick = () => { P.seek(m[b.dataset.jump]); scrollTo({ top: 0, behavior: 'smooth' }); });
     rest.querySelectorAll('[data-angle]').forEach(b => b.onclick = () => { rec.angle = b.dataset.angle; save(); draw(); });
-    rest.querySelectorAll('[data-q]').forEach(b => b.onclick = () => { rec.checks[b.dataset.q] = b.dataset.v; save(); draw(); });
   };
   const pos = e => { const r = P.cv.getBoundingClientRect(); return [(e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height]; };
-  P.cv.onpointerdown = e => { if (!tool) return; P.cv.setPointerCapture(e.pointerId); const [x, y] = pos(e); live = { k: tool, x1: x, y1: y, x2: x, y2: y }; };
+  P.cv.onpointerdown = e => {
+    if (!tool) return; const [x, y] = pos(e);
+    if (tool === 'club') {
+      const t = P.v.currentTime, m = rec.marks;
+      if (t < (m.address ?? m.top) || t > m.impact + (m.impact - m.top) * 0.35) return toast('The path runs from address to just after impact. Move the video there first.');
+      rec.clubFix = [...(rec.clubFix || []).filter(c => Math.abs(c.t - t) > 0.5 / P.fps), { t, x, y, fixed: true }]; tool = ''; save(); P.paint(); draw(); return;
+    }
+    P.cv.setPointerCapture(e.pointerId); live = { k: tool, x1: x, y1: y, x2: x, y2: y }; };
   P.cv.onpointermove = e => { if (!live) return; [live.x2, live.y2] = pos(e); P.paint(); };
   P.cv.onpointerup = P.cv.onpointercancel = () => { if (!live) return; if (Math.hypot(live.x2 - live.x1, live.y2 - live.y1) > 0.02) { rec.shapes.push(live); save(); } live = null; P.paint(); draw(); };
   draw();
@@ -487,26 +495,28 @@ async function trackSwing(rec, P) {
   const w = workSheet('Getting body tracking ready…'), v = P.v; stayAwake(true);
   try {
     if (!await poseReady()) { w.show('Downloading body tracking, 24 MB. This happens once and needs internet.', 0); try { await getPose(); } catch { toast('Body tracking could not be downloaded. Connect to the internet once and try again.'); return false; } }
-    const look = await tracker(), frames = new Map(), scan = async (ts, text, from, to) => {
-      for (const [i, t] of ts.entries()) { if (w.stop) return false; await seekTo(v, t); const f = look(v, v.currentTime); if (f) frames.set(f.t, f); w.show(i ? '' : text, from + (to - from) * (i + 1) / ts.length); if (i % 4 === 0) await wait(0); }
+    const look = await tracker(), frames = new Map(), pics = new Map(), scan = async (ts, text, from, to, grey) => {
+      for (const [i, t] of ts.entries()) { if (w.stop) return false; await seekTo(v, t); const f = look(v, v.currentTime, grey); if (f) { if (f.pic) pics.set(f.t, f.pic); frames.set(f.t, { t: f.t, p: f.p }); } w.show(i ? '' : text, from + (to - from) * (i + 1) / ts.length); if (i % 4 === 0) await wait(0); }
       return true;
     };
     const aspect = v.videoWidth / v.videoHeight, sorted = () => [...frames.values()].sort((a, b) => a.t - b.t), n = Math.round(Math.min(240, Math.max(60, v.duration / 0.12)));
     if (!await scan(Array.from({ length: n }, (_, i) => (i + 0.5) / n * v.duration), 'Looking for your swing…', 0, 0.5)) return false;
     const rough = findPhases(sorted(), aspect);
     if (!rough) { toast(frames.size < n * 0.3 ? 'Your body could not be seen clearly. Film with your whole body in view and good light.' : 'No full swing was found. Use a clip with one whole swing, from address to finish.'); return false; }
-    if (!await scan(closeUp(rough, v.duration, P.fps), 'Measuring your swing…', 0.5, 0.95)) return false;
+    if (!await scan(closeUp(rough, v.duration, P.fps), 'Measuring your swing…', 0.5, 0.88, true)) return false;
     const all = sorted(), down = rough.impact - rough.top, near = all.filter(f => f.t >= rough.start - down * 1.5 && f.t <= rough.end + down), found = findPhases(near, aspect) || rough;
-    rec.pose = { aspect, frames: near }; rec.marks = Object.fromEntries(PHASES.filter(([k]) => found[k] != null).map(([k]) => [k, found[k]])); rec.stills = {};
+    const marks = Object.fromEntries(PHASES.filter(([k]) => found[k] != null).map(([k]) => [k, found[k]]));
+    const d = marks.impact - marks.top, body = steady(near, aspect, marks), first = [...pics.values()][0];
+    const shots = body.filter(f => pics.has(f.t) && f.t >= (marks.address ?? marks.top) - d * 0.3 && f.t <= marks.impact + d * 0.35).map(f => ({ t: f.t, p: f.p, hand: handAt(f.p), grey: pics.get(f.t).grey }));
+    w.show('Following the club head…', 0.88);
+    const club = first ? await followClub(shots, first.W, first.H, d, async k => { w.show('', 0.88 + k * 0.1); await wait(0); }) : [];
+    if (w.stop) return false;
+    rec.pose = { aspect, frames: body.map(f => ({ t: f.t, p: Object.fromEntries(Object.entries(f.p).map(([k, q]) => [k, q.map(n => Math.round(n * 1e4) / 1e4)])) })), club }; rec.clubFix = []; rec.stills = {};
+    rec.marks = marks;
     for (const [k] of PHASES) if (rec.marks[k] != null) { await seekTo(v, rec.marks[k]); rec.stills[k] = still(rec, P, rec.marks[k]); }
     return true;
   } catch (e) { console.error(e); toast('The swing could not be analysed on this phone.'); return false; }
   finally { w.el.remove(); if (!clock.end) stayAwake(false); }
-}
-/** Tracks the frame on screen when a position is moved to it. */
-async function poseHere(rec, P) {
-  const f = (await tracker())(P.v, P.v.currentTime); if (!f) return;
-  rec.pose.frames = [...rec.pose.frames.filter(x => x.t !== f.t), f].sort((a, b) => a.t - b.t);
 }
 /** A small picture of the golfer with the body lines, for the report. */
 function still(rec, P, t) {
@@ -711,7 +721,7 @@ async function vaultScreen(_, alive) {
   for (const v of S.videos) { const f = await get('files', v.id); if (f) files.set(v.id, f); }
   if (!alive()) return;
   const ext = v => (files.get(v.id)?.name.match(/\.(mov|mp4|m4v|webm)$/i)?.[0] || '.mov').toLowerCase();
-  const text = ({ r, type }) => type === 'session' ? sessionNote(r, S.targets) : type === 'round' ? roundNote(r, ROUND) : videoNote(r, issuesNow(), r.vaultName + ext(r), r.pose ? analyseSwing(r, S.height, issuesNow()) : null);
+  const text = ({ r, type }) => type === 'session' ? sessionNote(r, S.targets) : type === 'round' ? roundNote(r, ROUND) : videoNote(r, r.vaultName + ext(r), r.pose ? analyseSwing(r, S.height, issuesNow()) : null);
   const count = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
   const mb = v => (files.get(v.id)?.blob.size || 0) / 1e6;
   main.innerHTML = `<p>Nothing is sent until you tap a button here. You need internet for this step.</p>

@@ -1,7 +1,7 @@
 // Turns saved records into Obsidian notes. Nothing here sends anything: app.js hands the files to the share sheet.
 import { METRICS, stats, shotCount } from './trackman.js';
 import { ANGLES, LEVEL, checkText, valueText } from './swing.js';
-import { CHECKS, FIXES, analyse, fixFirst } from './coach.js';
+import { FIXES, analyse } from './coach.js';
 
 const MON = 'Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split(' ');
 const parts = s => String(s).split('-');
@@ -46,9 +46,8 @@ export function roundNote(r, fields) {
     + `\n# Golf Round ${nice(r.date)}\n\n${r.course ? `Course: ${cell(r.course)}. ` : ''}Saved from Golf Kit on ${stamp()}.\n\n${rows.length ? table(['Item', 'Result'], rows.map(([k, n]) => [n, r[k]])) : ''}${r.note ? `\n## What cost the most shots\n${r.note}\n` : ''}${foot}`;
 }
 
-export function videoNote(v, issues, videoFile, res) {
-  const swing = v.type === 'swing', list = swing ? CHECKS[v.angle] || [] : [], first = swing ? fixFirst(v.angle, v.checks, issues) : null;
-  const m = v.marks || {}, say = { ok: 'Yes', work: 'No', na: "Can't tell" };
+export function videoNote(v, videoFile, res) {
+  const swing = v.type === 'swing', m = v.marks || {};
   let o = yaml({ title: `Golf ${swing ? 'Swing' : 'Shot'} ${nice(v.date)}`, type: swing ? 'golf-swing' : 'golf-shot', date: v.date, club: v.club, ...(swing ? { angle: v.angle } : {}), tags: `[golf, ${swing ? 'swing' : 'shot'}]` });
   o += `\n# Golf ${swing ? 'Swing' : 'Shot'} ${nice(v.date)}, ${cell(v.club)}\n\n${swing ? `Filmed ${ANGLES[v.angle].name.toLowerCase()}. ` : ''}Saved from Golf Kit on ${stamp()}.\n`;
   if (res) {
@@ -57,9 +56,7 @@ export function videoNote(v, issues, videoFile, res) {
     if (res.strengths.length) o += `\n## Strong points\n${res.strengths.map(c => `- ${c.name}: ${valueText(c)}`).join('\n')}\n`;
     o += `\n## Compared with good players\n${table(['Check', 'You', 'Good players', 'Result', 'Basis'], res.checks.map(c => [c.name, valueText(c), checkText(c), c.level ? LEVEL[c.level].word : '', c.basis]))}\nMeasured from one phone camera, so treat numbers as estimates.\n\n![[${v.vaultName} report.jpg]]\n`;
   }
-  if (first) o += `\n**From checking by eye:** ${first.fix}. ${first.how}\n`;
   if (v.note) o += `\n## Notes\n${v.note}\n`;
-  if (list.some(c => v.checks?.[c.id])) o += `\n## Swing check\n${table(['Check', 'Answer'], list.map(c => [c.q, say[v.checks[c.id]] || '']))}`;
   if (Object.keys(m).length) o += `\n## Key positions\n${table(['Position', 'Time in video (s)'], ['address', 'top', 'impact', 'finish'].filter(k => m[k] != null).map(k => [k[0].toUpperCase() + k.slice(1), m[k].toFixed(2)]))}`;
   return o + `\n## Video\n![[${videoFile}]]\n` + foot;
 }

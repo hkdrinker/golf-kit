@@ -136,25 +136,3 @@ export function buildPlan({ type, issues, focusClub, focusName, hasDriver }) {
       { m: 5, t: 'Finish', d: sim ? 'Save the Trackman report as a PDF and import it in Shots.' : 'Film two swings and add them in Swings.' }],
     notes: [] };
 }
-
-// Questions you answer while watching your own swing.
-export const CHECKS = {
-  'Down the line': [
-    { id: 'aim', at: 'address', w: 5, links: ['pathOut', 'pathIn'], q: 'Feet, hips and shoulders point parallel to the target line', fix: 'Square up your aim', how: 'Lay a club on the ground pointing at the target and stand parallel to it.' },
-    { id: 'inside', at: 'address', w: 4, links: ['pathOut'], q: 'Going back, the clubhead stays in line with the hands when the shaft is level', fix: 'Stop pulling the club inside', how: 'For the first metre back, keep the clubhead outside your hands.' },
-    { id: 'across', at: 'top', w: 3, links: ['pathOut'], q: 'At the top, the club points at the target or a little left of it', fix: 'Shorten the backswing', how: 'Stop when your left arm is level with your shoulders, so the club does not point right of the target.' },
-    { id: 'hips', at: 'impact', w: 5, links: ['pathOut', 'spread'], q: 'At impact, the hips are as far from the ball as at address', fix: 'Keep your hips back', how: 'Practise with your backside touching a wall or bag. Keep contact until after impact.' },
-    { id: 'finishd', at: 'finish', w: 2, links: ['spread'], q: 'The finish is balanced and can be held for three seconds', fix: 'Finish in balance', how: 'Swing at 80% and hold every finish for three seconds.' }],
-  'Face-on': [
-    { id: 'grip', at: 'address', w: 4, links: ['ftpClosed', 'ftpOpen'], q: 'Two to three knuckles show on the left hand', fix: 'Reset your grip', how: 'Hold the club in the fingers of the left hand and check that you see two to three knuckles.' },
-    { id: 'head', at: 'top', w: 4, links: ['spread'], q: 'The head stays within about its own width up to impact', fix: 'Keep your head steadier', how: 'Swing with your shadow or a mirror in front of you and keep your head inside one spot.' },
-    { id: 'arm', at: 'top', w: 2, links: [], q: 'The left arm is fairly straight at the top', fix: 'Turn more, lift less', how: 'Make a shorter backswing and turn your chest, rather than bending the left arm.' },
-    { id: 'weight', at: 'impact', w: 5, links: ['attackShallow', 'spread'], q: 'At impact, most weight is on the front foot', fix: 'Move onto the front foot', how: 'Hit half swings with 60% of your weight already on the front foot.' },
-    { id: 'hands', at: 'impact', w: 4, links: ['attackShallow'], q: 'With an iron, the hands are ahead of the ball at impact', fix: 'Lead with the hands', how: 'Hit small chip shots, finishing with the shaft and left arm in one line.' },
-    { id: 'finishf', at: 'finish', w: 2, links: ['spread'], q: 'The finish is balanced, with the chest facing the target', fix: 'Finish in balance', how: 'Swing at 80% and hold every finish for three seconds.' }],
-};
-
-export function fixFirst(angle, answers, issues) {
-  const bad = (CHECKS[angle] || []).filter(c => answers?.[c.id] === 'work');
-  return bad.map(c => ({ ...c, rank: c.w + (issues.slice(0, 2).some(i => c.links.includes(i.fix)) ? 2 : 0) })).sort((a, b) => b.rank - a.rank)[0] || null;
-}

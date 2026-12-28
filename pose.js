@@ -27,14 +27,16 @@ async function load() {
 }
 export async function tracker() {
   const e = await load(), c = document.createElement('canvas'), r4 = n => Math.round(n * 1e4) / 1e4;
-  /** Body points in one video frame as [x, y, confidence] from 0 to 1, or null when nobody is found. */
-  return (v, t) => {
+  /** Body points in one video frame as [x, y, confidence] from 0 to 1, or null when nobody is found. With grey, also the picture itself in grey, for finding the club. */
+  return (v, t, grey) => {
     const s = Math.min(1, 960 / Math.max(v.videoWidth, v.videoHeight));
     c.width = Math.round(v.videoWidth * s); c.height = Math.round(v.videoHeight * s);
-    c.getContext('2d', { willReadFrequently: true }).drawImage(v, 0, 0, c.width, c.height);
+    const g = c.getContext('2d', { willReadFrequently: true }); g.drawImage(v, 0, 0, c.width, c.height);
     const l = e.detect(c).landmarks[0];
     if (!l) return null;
     const p = {}; for (const [k, i] of Object.entries(KEEP)) p[k] = [r4(l[i].x), r4(l[i].y), Math.round((l[i].visibility ?? 1) * 100) / 100];
-    return { t, p };
+    if (!grey) return { t, p };
+    const d = g.getImageData(0, 0, c.width, c.height).data, o = new Uint8Array(c.width * c.height); for (let i = 0; i < o.length; i++) o[i] = (d[i * 4] * 77 + d[i * 4 + 1] * 150 + d[i * 4 + 2] * 29) >> 8;
+    return { t, p, pic: { grey: o, W: c.width, H: c.height } };
   };
 }
