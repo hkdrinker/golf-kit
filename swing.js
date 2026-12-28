@@ -1,0 +1,260 @@
+// Measures a swing from the body points that pose.js finds, and compares it with good players. Right-handed golfer. No network, no AI.
+import { kind } from './coach.js';
+
+export const PHASES = [['address', 'Address'], ['top', 'Top'], ['impact', 'Impact'], ['finish', 'Finish']];
+export const ANGLES = {
+  'Down the line': { name: 'Behind the ball', how: 'Phone behind the ball, looking at the target. Measures posture, hips, back knee and head height.' },
+  'Face-on': { name: 'Facing the ball', how: 'Phone in front of you, looking at your chest. Measures side-to-side movement of hips and head, body tilt and left arm.' },
+};
+const IN = 2.54;
+
+/* ---------- geometry, in units of video height ---------- */
+const mid = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, Math.min(a[2], b[2])];
+const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+const median = a => { const s = [...a].sort((x, y) => x - y), n = s.length; return n ? (s[(n - 1) >> 1] + s[n >> 1]) / 2 : null; };
+/** How far a joint is bent, in degrees. 0 is straight. */
+const bent = (a, b, c) => { const d = Math.abs(Math.atan2(a[1] - b[1], a[0] - b[0]) - Math.atan2(c[1] - b[1], c[0] - b[0])) * 180 / Math.PI; return 180 - Math.min(d, 360 - d); };
+const wrist = p => { const a = p.wrL, b = p.wrR, u = a[2] + 0.02, v = b[2] + 0.02; return [(a[0] * u + b[0] * v) / (u + v), (a[1] * u + b[1] * v) / (u + v), Math.max(a[2], b[2])]; };
+
+/** Adds the joints used for measuring. aspect is width / height. */
+function body(f, aspect) {
+  const p = {}; for (const k in f.p) p[k] = [f.p[k][0] * aspect, f.p[k][1], f.p[k][2]];
+  return { t: f.t, p, hand: wrist(p), hip: mid(p.hipL, p.hipR), sh: mid(p.shL, p.shR), head: mid(p.earL, p.earR) };
+}
+const torso = bs => median(bs.map(b => dist(b.hip, b.sh))) || 0.2;
+
+/* ---------- find the swing ---------- */
+/** Address, top, impact and finish times, or null when there is no swing. The fastest downswing wins, so practice swings are ignored. */
+export function findPhases(frames, aspect) {
+  const bs = frames.map(f => body(f, aspect)); if (bs.length < 8) return null;
+  const T = torso(bs), up = bs.map(b => (b.hip[1] - b.hand[1]) / T), t = bs.map(b => b.t), n = bs.length;
+  let best = null;
+  for (let j = 1; j < n; j++) {
+    if (up[j] > 0.3 || up[j] > up[j - 1] || (j + 1 < n && up[j] > up[j + 1])) continue;       // a low point of the hands
+    let i = j; for (let k = j - 1; k >= 0 && up[k] > up[i] - 0.3; k--) if (up[k] > up[i]) i = k;
+    if (up[i] < 0.7) continue;                                                                   // hands never got high
+    let e = j; for (let k = j + 1; k < n && up[k] > up[e] - 0.3; k++) if (up[k] > up[e]) e = k;
+    if (up[e] < 0.6) continue;                                                                   // no follow-through
+    const speed = (up[i] - up[j]) / (t[j] - t[i]);
+    if (!best || speed > best.speed) best = { speed, i, j, e };
+  }
+  if (!best) return null;
+  const { i, j, e } = best, move = (a, b) => dist(bs[a].hand, bs[b].hand) / T;
+  // Address: go back from the top to the last moment when shoulders and arms were still. Hands alone are not enough: from behind, they first move straight away from the camera.
+  const arms = ['shL', 'shR', 'elL', 'elR', 'wrL', 'wrR'], shifted = (x, y) => arms.reduce((s, k) => s + dist(bs[x].p[k], bs[y].p[k]), 0) / 6 / T;
+  let a = null;
+  for (let k = i - 1; k > 0; k--) {
+    if (up[k] > 0.25) continue;
+    let m = k - 1; while (m > 0 && t[k] - t[m] < (t[j] - t[i]) * 0.3) m--;
+    if (shifted(k, m) < 0.045) { a = k; break; }
+  }
+  if (a != null) { const rest = a; while (a + 1 < i && shifted(a + 1, rest) < 0.05) a++; }
+  // Impact: the hands come back to where they were at address. Without an address, use their lowest point.
+  let im = j;
+  if (a != null) for (let k = i + 1; k < e && t[k] <= t[j] + (t[j] - t[i]) * 0.4; k++) if (up[k] < 0.35 && move(k, a) < move(im, a)) im = k;
+  im = Math.max(im, j);
+  // Finish: after impact, the first moment the hands are high and almost still.
+  let fin = e;
+  for (let k = im + 1; k < n - 1; k++) {
+    let q = k + 1; while (q < n - 1 && t[q] - t[k] < (t[im] - t[i]) * 0.3) q++;
+    if (up[k] > 0.6 && shifted(k, q) < 0.06) { fin = k; break; }
+  }
+  return { ...(a != null ? { address: t[a] } : {}), top: t[i], impact: t[im], finish: t[fin], start: a != null ? t[a] : t[0], end: Math.min(t[n - 1], t[fin]) };
+}
+
+/** Which moments to look at closely once the swing is roughly known. */
+export function closeUp(m, duration, fps) {
+  const out = [], down = m.impact - m.top, add = (a, b, n) => { const s = Math.max((b - a) / n, 1 / fps); for (let t = a; t < b; t += s) out.push(t); };
+  add(Math.max(0, m.start - down * 0.8), m.top - down * 0.3, 45);
+  add(m.top - down * 0.3, m.impact + down * 0.4, 50);
+  add(m.impact + down * 0.4, Math.min(duration, m.end + down * 0.5), 25);
+  return out.map(t => (Math.floor(t * fps) + 0.5) / fps).filter((t, i, a) => t < duration && t !== a[i - 1]);
+}
+
+/* ---------- checks for each camera angle ---------- */
+const TOUR = 'Tour data', GUIDE = 'Coaching guide';
+const isWood = club => ['driver', 'wood'].includes(kind(club));
+const TEMPO = {
+  id: 'tempo', name: 'Tempo', unit: ' to 1', dp: 1, at: 'impact', w: 3, basis: TOUR, src: 'SportsBox AI, 2026', links: ['spread'],
+  range: c => isWood(c) ? [2.7, 5.1] : [2.9, 4.7], near: 0.6,
+  low: { fix: 'Take more time going back', why: 'Your backswing is quick compared with your downswing, so there is little time to set up the strike.', drills: ['Metronome swings: set the Tempo tab to a slow beat, start on one beat and reach the top on a later one. 10 swings.', 'Pause at the top: hold for one second, then swing. 10 balls at half speed.', 'Feet together: swing at 70% with your feet touching. 10 balls.'] },
+  high: { fix: 'Speed up a slow backswing', why: 'Your backswing is long and slow compared with your downswing, which makes the timing hard to repeat.', drills: ['Metronome swings: use the Tempo tab and keep the same count for every swing. 10 swings.', 'Three in a row: make three non-stop practice swings, then hit. 8 balls.', 'Shorter backswing: stop when your left arm is level with your shoulders. 10 balls.'] },
+};
+const CHECKS = {
+  'Down the line': [
+    { id: 'bend', name: 'Forward bend at address', unit: '°', dp: 0, at: 'address', w: 3, basis: TOUR, src: 'SportsBox AI about 30°, GOLFTEC about 40°', links: [],
+      range: () => [28, 42], near: 5,
+      low: { fix: 'Bend more from the hips at address', why: 'Standing too upright leaves little room for the arms and makes the swing flat.', drills: ['Club on the spine: hold a club along your back, touching head, back and tailbone. Bend from the hips and keep all three touching. 10 times.', 'Backside to the wall: stand a hand’s width away and push your hips back until they touch. 10 times.', 'Mirror check: set up side-on to a mirror and match the good-player range. 5 times.'] },
+      high: { fix: 'Stand a little taller at address', why: 'Too much bend pushes your weight to the toes, and the body then has to stand up during the swing.', drills: ['Chin up: set up with your chest proud and chin off your chest. 10 times.', 'Rock and settle: rock from toes to heels, then settle in the middle of your feet. Before every ball, 10 balls.', 'Arms hang: let your arms hang straight down, then grip the club there. 10 times.'] } },
+    { id: 'posture', name: 'Bend change, address to impact', unit: '°', dp: 0, sign: true, at: 'impact', w: 5, basis: TOUR, src: 'SportsBox AI: about the same at both, ±6° allowed here', links: ['pathOut', 'spread'],
+      range: () => [-6, 6], near: 5,
+      low: { fix: 'Stay in your posture through impact', why: 'Your upper body stands up before the strike. The club then has to be saved by the hands, which hurts contact and direction.', drills: ['Backside on the wall: make slow swings with your backside touching a wall from start to impact. 10 swings.', 'Chest to the ball: hit half swings and feel your chest still pointing down at impact. 10 balls.', 'Freeze after impact: stop with hands at hip height and check that your bend has not changed. 8 balls.'] },
+      high: { fix: 'Stop dipping into the ball', why: 'Your upper body bends further down on the way to the ball, so the low point of the swing moves around.', drills: ['Head on the wall: rest your forehead on a cushion against a wall and make slow swings with no club. 10 times.', 'Tall and turn: half swings, feeling the same height from start to finish. 10 balls.', 'Brush the ground: practice swings that touch the ground in the same spot. 10 swings.'] } },
+    { id: 'hips', name: 'Hips towards the ball at impact', unit: ' cm', dp: 0, sign: true, at: 'impact', w: 5, basis: GUIDE, src: 'Good players keep the hips back; ranges set by this app', links: ['pathOut', 'spread'],
+      range: () => [-8, 4], near: 4,
+      low: { fix: 'Keep your weight centred', why: 'Your hips move well away from the ball, which can pull you onto your heels.', drills: ['Heel lift: hit half swings with your heels just off the ground. 8 balls.', 'Rock and settle: settle in the middle of your feet before every ball. 10 balls.', 'Hold the finish: keep your balance for three seconds. 10 balls.'] },
+      high: { fix: 'Keep your hips back', why: 'Your hips move towards the ball, so the arms run out of room. That often sends the path to the right and makes the hands flip the face shut.', drills: ['Backside on the wall: touch the wall with both sides at address, the right at the top and the left at impact. 10 slow swings.', 'Bag behind you: hit half swings with your bag touching your backside, and keep contact. 10 balls.', 'Feet-back setup: hit half swings with your weight slightly towards your heels. 8 balls.'] } },
+    { id: 'knee', name: 'Back knee change, address to top', unit: '°', dp: 0, sign: true, at: 'top', w: 2, basis: TOUR, src: 'GEARS, 61 Tour swings', links: [], flip: true,
+      range: c => isWood(c) ? [-11, 12] : [-5, 12], near: 5,
+      low: { fix: 'Don’t sink into the back knee', why: 'Your back knee bends more going back, which stops the hips turning.', drills: ['Hip turn drill: arms crossed on your chest, turn until your right pocket is behind you. 10 times.', 'Let the knee give: allow the right leg to straighten slightly as you turn. 10 slow swings.', 'Stop at the top and check the right knee. 8 swings.'] },
+      high: { fix: 'Keep some flex in the back knee', why: 'Your back leg goes nearly straight, so you lose the push for the downswing.', drills: ['Ball between the knees: hold a small ball there to the top. 10 slow swings.', 'Stop at the top: check that the right knee is still soft. 8 swings.', 'Three-quarter swings: shorten the backswing until the knee stays flexed. 10 balls.'] } },
+    { id: 'headUp', name: 'Head height change at impact', unit: ' cm', dp: 0, sign: true, at: 'impact', w: 3, basis: GUIDE, src: 'Ranges set by this app', links: ['spread'],
+      range: () => [-8, 4], near: 4,
+      low: { fix: 'Keep your height on the way down', why: 'Your head drops a lot before impact, so it is hard to find the ball at the same height each time.', drills: ['Brush the ground: practice swings that touch the same spot. 10 swings.', 'Head on the wall: forehead on a cushion against a wall, slow swings with no club. 10 times.', 'Smooth 80%: hit at 80% effort. 10 balls.'] },
+      high: { fix: 'Keep your head down to impact', why: 'Your head rises before the strike, which leads to thin shots.', drills: ['See the tee: keep looking at the tee or mark until the ball has gone. 10 balls.', 'Chest to the ball: half swings with your chest pointing down at impact. 10 balls.', 'Backside on the wall: slow swings, keeping contact to impact. 10 swings.'] } },
+    TEMPO],
+  'Face-on': [
+    { id: 'shift', name: 'Hips towards target at impact', unit: ' cm', dp: 0, sign: true, at: 'impact', w: 5, basis: TOUR, src: 'SportsBox AI and GEARS', links: ['attackShallow', 'spread'],
+      range: c => isWood(c) ? [2.4 * IN, 6.2 * IN] : [3.2 * IN, 5.5 * IN], near: 3,
+      low: { fix: 'Move onto your front foot', why: 'Your hips stay back, so the club reaches its lowest point too early. That causes heavy and thin shots.', drills: ['Step through: hit half swings and let your back foot step towards the target after impact. 10 balls.', 'Front-foot halves: start with 60% of your weight on the front foot and keep it there. 10 balls.', 'Bump the bag: put your bag just outside your front hip and touch it before you hit. 10 slow swings.'] },
+      high: { fix: 'Turn more, slide less', why: 'Your hips slide a long way towards the target, so there is less turn and the arms get stuck behind.', drills: ['Wall by the front hip: stand about 10 cm from it and turn without leaning on it. 10 slow swings.', 'Left pocket back: feel your left pocket move behind you through impact. 10 balls.', 'Feet together: swing at 70% with your feet touching. 10 balls.'] } },
+    { id: 'sway', name: 'Hips away from target going back', unit: ' cm', dp: 0, at: 'top', w: 3, basis: TOUR, src: 'SportsBox AI', links: ['attackShallow', 'spread'],
+      range: c => isWood(c) ? [0, 2.8 * IN] : [0, 2 * IN], near: 3,
+      high: { fix: 'Turn instead of swaying back', why: 'Your hips slide away from the target going back, and it is hard to return to the same place every time.', drills: ['Wall by the back hip: stand a few centimetres away and turn without touching it. 10 times.', 'Club across the hips: hold it there and turn it, without moving sideways. 10 times.', 'Weight inside the back foot: hit half swings feeling pressure on the inside of that foot. 10 balls.'] } },
+    { id: 'tilt', name: 'Body tilt away from target at impact', unit: '°', dp: 0, at: 'impact', w: 4, basis: TOUR, src: 'GEARS, 61 Tour swings', links: ['attackShallow'],
+      range: c => isWood(c) ? [14, 21] : [11, 17], near: 5,
+      low: { fix: 'Keep your chest behind the hips', why: 'Your upper body moves over or past the hips, which makes the strike steep and weak.', drills: ['Hips first: start the downswing with the hips while your chest stays back. 10 slow swings.', 'Head behind the ball: feel your head stay behind the ball until it has gone. 10 balls.', 'Right hand low: at address, touch your right knee with your right hand to feel the tilt, then grip. 10 times.'] },
+      high: { fix: 'Don’t hang back at impact', why: 'Your upper body leans well away from the target, so irons are hit on the way up.', drills: ['Front-foot halves: 60% of your weight forward from start to finish. 10 balls.', 'Finish on the front foot: hold it for three seconds with the back toe light. 10 balls.', 'Towel behind the ball: lay it 10 cm back and miss it. 10 balls.'] } },
+    { id: 'headBack', name: 'Head movement, address to top', unit: ' cm', dp: 0, sign: true, at: 'top', w: 4, basis: GUIDE, src: 'Minus is away from the target; ranges set by this app', links: ['spread'],
+      range: () => [-8, 3], near: 4,
+      low: { fix: 'Keep your head steadier going back', why: 'Your head moves a long way from the target, so the low point of the swing moves with it.', drills: ['Shadow drill: stand with the sun or a light behind you and keep your head shadow on one spot. 10 swings.', 'Phone mirror: use the front camera and keep your head inside one area. 10 slow swings.', 'Feet together: swing at 70% with your feet touching. 10 balls.'] },
+      high: { fix: 'Don’t lean towards the target going back', why: 'Your head moves towards the target in the backswing, which makes the downswing steep.', drills: ['Load the back side: feel your chest turn over the back leg. 10 slow swings.', 'Head against a wall: light touch on the target side, and turn away without pushing it. 10 times.', 'Pause at the top: check that your chest is over the inside of the back leg. 8 swings.'] } },
+    { id: 'headHit', name: 'Head movement, address to impact', unit: ' cm', dp: 0, sign: true, at: 'impact', w: 4, basis: GUIDE, src: 'Plus is towards the target; ranges set by this app', links: ['spread'],
+      range: () => [-12, 3], near: 4,
+      low: { fix: 'Return your head to the ball', why: 'Your head is still far behind where it started, so the club bottoms out early.', drills: ['Front-foot halves: 60% of your weight forward throughout. 10 balls.', 'Step through: let your back foot step towards the target after impact. 10 balls.', 'Brush ahead: brush the ground in front of the ball position. 10 swings.'] },
+      high: { fix: 'Stay behind the ball', why: 'Your head moves past where it started before impact, which makes the strike steep and pushes power away.', drills: ['Head on a spot: look at the back of the ball until it has gone. 10 balls.', 'Hips first: start down with the hips while your chest stays back. 10 slow swings.', 'Feet together: swing at 70% with your feet touching. 10 balls.'] } },
+    { id: 'arm', name: 'Left arm bend at the top', unit: '°', dp: 0, at: 'top', w: 2, basis: GUIDE, src: 'Ranges set by this app', links: [],
+      range: () => [0, 25], near: 15,
+      high: { fix: 'Turn more, lift less', why: 'Your left arm folds at the top, so the club travels a different distance each time.', drills: ['Shorter backswing: stop when your left arm is level with your shoulders. 10 balls.', 'Left arm only: slow half swings with a short club. 10 swings.', 'Chest to the back leg: keep turning your chest instead of lifting the arms. 10 slow swings.'] } },
+    TEMPO],
+};
+export const checkText = c => { const r = c.goal.map(v => c.sign && v > 0 ? `+${v.toFixed(c.dp)}` : v.toFixed(c.dp)); return `${r[0]} to ${r[1]}${c.unit === ' to 1' ? '' : c.unit}`; };
+export const valueText = c => c.value == null ? 'Not seen' : `${c.sign && c.value > 0 ? '+' : ''}${(+c.value.toFixed(c.dp) || 0).toFixed(c.dp)}${c.unit}`;
+
+/* ---------- measure ---------- */
+/** Body at a moment: the middle value of the nearest tracked frames, so one bad frame does not decide a number. */
+function at(bs, t) {
+  if (t == null) return null;
+  const near = bs.map(b => [Math.abs(b.t - t), b]).sort((a, b) => a[0] - b[0]).slice(0, 3).map(x => x[1]);
+  if (!near.length) return null;
+  const p = {}; for (const k in near[0].p) p[k] = [0, 1, 2].map(i => median(near.map(b => b.p[k][i])));
+  return { p, hand: wrist(p), hip: mid(p.hipL, p.hipR), sh: mid(p.shL, p.shR), head: mid(p.earL, p.earR) };
+}
+
+/** All results for one swing video. height is in cm. */
+export function analyseSwing(rec, height, issues = []) {
+  const { frames, aspect } = rec.pose, m = rec.marks, bs = frames.map(f => body(f, aspect));
+  const A = at(bs, m.address), top = at(bs, m.top), I = at(bs, m.impact), dtl = rec.angle === 'Down the line', v = {}, notes = [];
+  const deg = Math.PI / 180, down = m.impact - m.top;
+  if (A) {
+    const p = A.p, leg = (dist(p.hipL, p.knL) + dist(p.knL, p.anL) + dist(p.hipR, p.knR) + dist(p.knR, p.anR)) / 2, tor = dist(A.hip, A.sh);
+    // Ankle to hip to shoulder is about 78% of a person's height (Winter, body segment lengths). From the front, the bent torso looks shorter.
+    const cm = height ? height * (dtl ? 0.78 : 0.73) / (leg + tor) : null;
+    const wide = Math.abs(p.shL[0] - p.shR[0]) / tor;
+    if (dtl ? wide > 0.75 : wide < 0.4) notes.push(`This looks filmed from the other angle. Check that “${ANGLES[rec.angle].name}” is right.`);
+    if (dtl) {
+      const face = Math.sign(p.toL[0] + p.toR[0] - p.heL[0] - p.heR[0]) || 1, lean = b => Math.atan2((b.sh[0] - b.hip[0]) * face, b.hip[1] - b.sh[1]) / deg;
+      v.bend = lean(A);
+      if (I) { v.posture = lean(I) - lean(A); if (cm) { v.hips = (I.hip[0] - A.hip[0]) * face * cm; v.headUp = (A.head[1] - I.head[1]) * cm; } }
+      if (top) v.knee = bent(p.hipR, p.knR, p.anR) - bent(top.p.hipR, top.p.knR, top.p.anR);
+    } else {
+      const target = Math.sign(p.anL[0] - p.anR[0]) || 1, x = (b, k) => (b[k][0] - A[k][0]) * target * cm;
+      if (cm && I) { v.shift = x(I, 'hip'); v.headHit = x(I, 'head'); }
+      if (cm && top) { v.headBack = x(top, 'head'); v.sway = Math.max(0, ...bs.filter(b => b.t >= m.address && b.t <= m.top).map(b => -x(b, 'hip'))); }
+      if (I) v.tilt = Math.atan2((I.hip[0] - I.sh[0]) * target, I.hip[1] - I.sh[1]) / deg;
+    }
+    if (m.address < m.top && down > 0) v.tempo = (m.top - m.address) / down;
+  } else notes.push('Address was not found. Pause the video just before the club moves and set Address below.');
+  if (!dtl && top) v.arm = bent(top.p.shL, top.p.elL, top.p.wrL);
+  if (!height) notes.push('Add your height to measure movement in centimetres.');
+  if (down > 0 && down * rec.fps < 12) notes.push('The downswing has few frames, so impact and tempo are approximate. Film in Slo-mo for better results.');
+  const linked = issues.slice(0, 2).map(i => i.fix);
+  const checks = CHECKS[rec.angle].map(c => {
+    const goal = c.range(rec.club), value = Number.isFinite(v[c.id]) ? v[c.id] : null, shown = value == null ? null : +value.toFixed(c.dp);
+    const off = value == null ? 0 : shown < +goal[0].toFixed(c.dp) ? shown - goal[0] : shown > +goal[1].toFixed(c.dp) ? shown - goal[1] : 0;
+    const level = value == null ? null : !off ? 'good' : Math.abs(off) <= c.near ? 'close' : 'work';
+    const link = c.links.find(l => linked.includes(l)), advice = off ? (off < 0 ? c.low : c.high) : null;
+    return { ...c, goal, value, level, advice, link, rank: off && advice ? c.w * (level === 'work' ? 2 : 1) + (link ? 2 : 0) : 0 };
+  });
+  const seen = checks.filter(c => c.level), good = seen.filter(c => c.level === 'good').sort((a, b) => b.w - a.w);
+  return { checks, notes, strengths: good.slice(0, 2), fix: checks.filter(c => c.rank).sort((a, b) => b.rank - a.rank)[0] || null, good: good.length, seen: seen.length };
+}
+
+/* ---------- drawing ---------- */
+const BONES = [['shL', 'elL'], ['elL', 'wrL'], ['shR', 'elR'], ['elR', 'wrR'], ['shL', 'shR'], ['hipL', 'hipR'], ['hipL', 'knL'], ['knL', 'anL'], ['hipR', 'knR'], ['knR', 'anR'], ['heL', 'toL'], ['heR', 'toR']];
+export const LEVEL = { good: { mark: '✓', word: 'Good', dark: '#5fd38d' }, close: { mark: '!', word: 'Close', dark: '#ffc94d' }, work: { mark: '✕', word: 'Work on', dark: '#ff8a7a' } };
+
+function poseAt(frames, t) {
+  let i = frames.findIndex(f => f.t >= t); if (i < 0) i = frames.length - 1;
+  const b = frames[i], a = frames[Math.max(0, i - 1)], gap = b.t - a.t, u = gap ? Math.min(1, Math.max(0, (t - a.t) / gap)) : 0, p = {};
+  for (const k in b.p) p[k] = [0, 1, 2].map(j => a.p[k][j] + (b.p[k][j] - a.p[k][j]) * u);
+  return p;
+}
+/** Lines on the body, a dot on each joint, and the path of the hands so far. (x, y, w, h) is where the video sits on the canvas. */
+export function drawBody(g, rec, t, x, y, w, h, path = true) {
+  const { frames } = rec.pose, m = rec.marks; if (!frames.length) return;
+  const p = poseAt(frames, t), P = q => [x + q[0] * w, y + q[1] * h], lw = Math.max(2, h * 0.0045);
+  const line = pts => { for (const [c, k] of [['#0009', 2], ['#ffffff', 1]]) { g.strokeStyle = c; g.lineWidth = lw * k; g.beginPath(); pts.forEach((q, i) => i ? g.lineTo(...P(q)) : g.moveTo(...P(q))); g.stroke(); } };
+  g.save(); g.lineCap = g.lineJoin = 'round';
+  if (path && m.top != null) {
+    const a = m.address ?? frames[0].t, pts = frames.filter(f => f.t >= a && f.t <= Math.min(t, m.finish ?? Infinity)).map(f => wrist(f.p)).map((q, i, a) => { const near = a.slice(Math.max(0, i - 3), i + 4); return [0, 1].map(j => near.reduce((s, b) => s + b[j], 0) / near.length); });
+    if (pts.length > 1) for (const [c, k] of [['#0008', 3], ['#ff7a1f', 1.7]]) {
+      g.strokeStyle = c; g.lineWidth = lw * k; g.beginPath(); g.moveTo(...P(pts[0]));
+      for (let i = 1; i < pts.length - 1; i++) g.quadraticCurveTo(...P(pts[i]), ...P(mid(pts[i], pts[i + 1])));
+      g.lineTo(...P(pts.at(-1))); g.stroke();
+    }
+  }
+  const seen = k => p[k][2] > 0.25;       // a hidden arm is a guess, so it is not drawn
+  for (const [a, b] of BONES) if (seen(a) && seen(b)) line([p[a], p[b]]);
+  line([mid(p.hipL, p.hipR), mid(p.shL, p.shR), mid(p.earL, p.earR)]);
+  for (const k in p) if (seen(k) && !/nose|ear|he|to/.test(k)) { g.fillStyle = '#ffe14a'; g.strokeStyle = '#0009'; g.lineWidth = lw * 0.6; g.beginPath(); g.arc(...P(p[k]), lw * 1.5, 0, 7); g.fill(); g.stroke(); }
+  g.restore();
+}
+
+const font = (s, b) => `${b || 400} ${Math.round(s)}px -apple-system,system-ui,"Helvetica Neue",Arial,sans-serif`;
+/** The dark panel under the coach video. Each check lights up when the swing reaches it. */
+export function drawPanel(g, rec, res, t, x, y, w, h) {
+  const list = res.checks.filter(c => c.level), row = h / (list.length + 1.5), s = Math.min(row * 0.56, w * 0.038), pad = w * 0.045;
+  g.fillStyle = '#101815'; g.fillRect(x, y, w, h); g.textBaseline = 'middle';
+  g.fillStyle = '#fff'; g.textAlign = 'left'; g.font = font(s * 1.05, 700); g.fillText(`${rec.club} swing, ${ANGLES[rec.angle].name.toLowerCase()}`, x + pad, y + row * 0.75);
+  const done = t >= (rec.marks.finish ?? rec.marks.impact);
+  if (done) { g.textAlign = 'right'; g.fillText(`${res.good} of ${res.seen} good`, x + w - pad, y + row * 0.75); }
+  list.forEach((c, i) => {
+    const cy = y + row * (i + 1.75), on = t >= rec.marks[c.at];
+    g.textAlign = 'left'; g.font = font(s, 500); g.fillStyle = on ? '#fff' : '#7f8f87'; g.fillText(c.name, x + pad, cy);
+    if (!on) return;
+    g.textAlign = 'right'; g.font = font(s, 700); g.fillStyle = '#fff'; g.fillText(valueText(c), x + w - pad - s * 1.7, cy);
+    g.fillStyle = LEVEL[c.level].dark; g.fillText(LEVEL[c.level].mark, x + w - pad, cy);
+  });
+}
+
+function wrap(g, text, x, y, w, lh) {
+  let line = ''; for (const word of text.split(' ')) { const n = line ? `${line} ${word}` : word; if (g.measureText(n).width > w && line) { g.fillText(line, x, y); y += lh; line = word; } else line = n; }
+  g.fillText(line, x, y); return y + lh;
+}
+/** One-page report as a picture. stills are loaded images for address, top and impact. */
+export function drawReport(rec, res, stills, date) {
+  const W = 1080, pad = 60, c = document.createElement('canvas'), g = c.getContext('2d');
+  const paint = H => {
+    c.width = W; c.height = H; g.fillStyle = '#101815'; g.fillRect(0, 0, W, H); g.textBaseline = 'top'; g.textAlign = 'left';
+    let y = 56; const inner = W - pad * 2;
+    g.fillStyle = '#fff'; g.font = font(64, 750); g.fillText('Swing report', pad, y);
+    g.textAlign = 'right'; g.font = font(64, 750); g.fillStyle = '#ff7a1f'; g.fillText(`${res.good} of ${res.seen} good`, W - pad, y); g.textAlign = 'left'; y += 80;
+    g.fillStyle = '#b6c4bc'; g.font = font(32); g.fillText(`${date}, ${rec.club}, ${ANGLES[rec.angle].name.toLowerCase()}`, pad, y); y += 66;
+    const sw = (inner - 32) / 3, sh = sw * 4 / 3;
+    stills.forEach(([name, img], i) => { const x = pad + i * (sw + 16); if (img) g.drawImage(img, x, y, sw, sh); else { g.fillStyle = '#1d2924'; g.fillRect(x, y, sw, sh); } g.fillStyle = '#b6c4bc'; g.font = font(28); g.fillText(name, x, y + sh + 10); }); y += sh + 72;
+    g.font = font(26); g.fillStyle = '#b6c4bc'; g.fillText('Check', pad, y); g.textAlign = 'right'; g.fillText('You', 635, y); g.fillText('Good players', 850, y); g.textAlign = 'left'; y += 40;
+    for (const k of res.checks) {
+      g.fillStyle = '#2c3b34'; g.fillRect(pad, y, inner, 2); y += 16;
+      g.fillStyle = '#fff'; g.font = font(26); g.fillText(k.name, pad, y + 1); g.textAlign = 'right'; g.font = font(28, 700); g.fillText(valueText(k), 635, y); g.font = font(28); g.fillText(checkText(k), 850, y);
+      if (k.level) { g.fillStyle = LEVEL[k.level].dark; g.font = font(28, 700); g.fillText(`${LEVEL[k.level].word} ${LEVEL[k.level].mark}`, W - pad, y); } g.textAlign = 'left'; y += 44;
+    }
+    y += 24;
+    const title = t => { g.fillStyle = '#ff7a1f'; g.font = font(30, 700); g.fillText(t, pad, y); y += 44; };
+    if (res.strengths.length) { title(res.strengths.length > 1 ? 'Strong points' : 'Strong point'); g.fillStyle = '#fff'; g.font = font(32); for (const k of res.strengths) y = wrap(g, `${k.name}: ${valueText(k)}`, pad, y, inner, 42); y += 24; }
+    if (res.fix) { const f = res.fix.advice; title('Fix this first'); g.fillStyle = '#fff'; g.font = font(42, 700); y = wrap(g, f.fix, pad, y, inner, 52); g.font = font(30); y = wrap(g, f.why, pad, y + 4, inner, 40) + 24; title('Drills'); g.fillStyle = '#fff'; g.font = font(30); f.drills.forEach((d, i) => { g.fillText(`${i + 1}.`, pad, y); y = wrap(g, d, pad + 44, y, inner - 44, 40) + 8; }); }
+    else { title('Next step'); g.fillStyle = '#fff'; g.font = font(32); y = wrap(g, res.seen ? 'Every measured check is in range. Keep the drill from your session plan.' : 'Nothing could be measured. Film again with your whole body in view.', pad, y, inner, 42); }
+    y += 20; g.fillStyle = '#8fa097'; g.font = font(24); return wrap(g, 'Measured from one phone camera, so treat numbers as estimates. Good-player ranges mix published Tour data and coaching guides; Golf Kit shows which.', pad, y, inner, 32) + 40;
+  };
+  paint(Math.ceil(paint(100))); return c;
+}

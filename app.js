@@ -2,6 +2,8 @@ import { METRICS, readPdf, stats, shotCount } from './trackman.js';
 import { DEFAULT_TARGETS, FIXES, CHECKS, analyse, buildPlan, fixFirst, kind, targetFor } from './coach.js';
 import { nameFor, sessionNote, roundNote, videoNote } from './vault.js';
 import { metro, start as metroStart, stop as metroStop, setVolume, clampBpm, MIN, MAX } from './metronome.js';
+import { ANGLES, LEVEL, PHASES, findPhases, closeUp, analyseSwing, checkText, valueText, drawBody, drawPanel, drawReport } from './swing.js';
+import { POSE_CACHE, poseReady, getPose, tracker } from './pose.js';
 import { movingSpots, findFlight, buildCurve, drawTrace } from './tracer.js';
 
 /* ---------- helpers ---------- */
@@ -52,6 +54,7 @@ async function load() {
   S.sessions.sort(byDate); S.videos.sort(byDate); S.rounds.sort(byDate);
   Object.assign(S.targets, (await get('kv', 'targets'))?.v);
   Object.assign(S.plan, (await get('kv', 'plan'))?.v);
+  S.height = (await get('kv', 'height'))?.v || null;
   const m = (await get('kv', 'metro'))?.v;
   if (m && !metro.playing) { metro.bpm = clampBpm(+m.bpm || 72); metro.group = +m.group || 1; metro.volume = m.volume ?? 0.8; S.step = +m.step || 1; S.unit = m.unit || 'bpm'; }
 }
@@ -262,9 +265,9 @@ function libraryScreen(type) {
   const list = S.videos.filter(v => v.type === type);
   main.innerHTML = `<label class="btn go" style="width:100%">${swing ? 'Add swing videos' : 'Add a shot video'}<input type="file" id="add" accept="video/*"${swing ? ' multiple' : ''}></label>
   <div id="busy" hidden><p class="mute" style="margin:12px 0 6px">Saving to this phone…</p></div>
-  ${list.length ? `<div class="lib">${list.map(v => `<a href="#${swing ? 'video' : 'trace'}/${v.id}"><span class="th" style="${v.thumb ? `background-image:url(${v.thumb})` : ''}"></span><b>${esc(v.club)}${swing ? ', ' + esc(v.angle.toLowerCase()) : ''}</b><span class="mute">${fd(v.date)}${!swing && v.trace?.saved ? ', traced' : ''}</span></a>`).join('')}</div>` : ''}
+  ${list.length ? `<div class="lib">${list.map(v => `<a href="#${swing ? 'video' : 'trace'}/${v.id}"><span class="th" style="${v.thumb ? `background-image:url(${v.thumb})` : ''}"></span><b>${esc(v.club)}${swing ? ', ' + esc(ANGLES[v.angle].name.toLowerCase()) : ''}</b><span class="mute">${fd(v.date)}${swing && v.pose ? ', analysed' : ''}${!swing && v.trace?.saved ? ', traced' : ''}</span></a>`).join('')}</div>` : ''}
   <div class="empty"><h3>${swing ? 'How to film a swing' : 'How to film a shot'}</h3><p style="margin-top:6px">${swing
-    ? 'Use the iPhone Camera app in Slo-mo. Put the phone on a tripod at hand height, with your whole body and the club in view. Film from behind, looking at the target, and from the front.'
+    ? 'Use the iPhone Camera app in Slo-mo. Put the phone on a tripod at hand height, with your whole body and the club in view. Stand it behind the ball looking at the target, or facing the ball looking at your chest. You choose which one after adding the video.'
     : 'Use the normal Video mode at 60 frames a second, on a tripod that does not move. Stand the phone behind the ball, looking at the target, with plenty of sky in view. Use a white ball. Keep filming until the ball lands.'}</p></div>`;
   $('#add').onchange = async e => {
     const files = [...e.target.files]; if (!files.length) return;
@@ -380,26 +383,26 @@ async function shareFile(file) {
   if (navigator.canShare?.({ files: [file] })) { try { await navigator.share({ files: [file] }); return true; } catch (e) { if (e.name === 'AbortError') return false; } }
   const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = file.name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 60000); return true;
 }
-const videoFooter = rec => `<h2>Details</h2><div class="g2"><label>Date<input type="date" id="v-date" value="${rec.date}"></label><label>Club<select id="v-club">${options(CLUBS, rec.club)}</select></label></div><label style="margin-top:12px">Notes<textarea id="v-note" rows="2">${esc(rec.note)}</textarea></label>
+const videoFooter = (rec, club = true) => `<h2>Details</h2><div class="g2"><label>Date<input type="date" id="v-date" value="${rec.date}"></label>${club ? `<label>Club<select id="v-club">${options(CLUBS, rec.club)}</select></label>` : ''}</div><label style="margin-top:12px">Notes<textarea id="v-note" rows="2">${esc(rec.note)}</textarea></label>
   <div class="row" style="margin-top:14px"><button id="v-share">Share original</button><button class="bad" id="v-del">Delete video</button></div>`;
 function wireFooter(rec, P, back) {
   const save = () => put('videos', rec);
   $('#v-date').onchange = e => { if (e.target.value) { rec.date = e.target.value; save(); } };
-  $('#v-club').onchange = e => { rec.club = e.target.value; save(); };
+  if ($('#v-club')) $('#v-club').onchange = e => { rec.club = e.target.value; save(); };
   $('#v-note').oninput = e => { rec.note = e.target.value; save(); };
   $('#v-share').onclick = () => shareFile(new File([P.file.blob], P.file.name, { type: P.file.blob.type || 'video/quicktime' }));
   $('#v-del').onclick = async e => { if (!confirmTap(e.target, 'Tap again to delete')) return; await del(['videos', 'files'], rec.id); await load(); location.hash = back; };
 }
 
 /* ---------- swing review ---------- */
-const PHASES = [['address', 'Address'], ['top', 'Top'], ['impact', 'Impact'], ['finish', 'Finish']];
 async function videoScreen(id, alive) {
   const rec = S.videos.find(v => v.id === id);
   if (!rec) return location.replace('#swings');
   head('Swing', 'swings');
   main.innerHTML = '';
-  let tool = '', live = null;
-  const paint = (g, W, H) => {
+  let tool = '', live = null, body = true;
+  const paint = (g, W, H, t) => {
+    if (rec.pose && body) drawBody(g, rec, t, 0, 0, W, H);
     g.lineWidth = Math.max(3, W * 0.006); g.lineCap = 'round'; g.font = `600 ${Math.round(W * 0.04)}px -apple-system,sans-serif`;
     for (const s of [...rec.shapes, live].filter(Boolean)) {
       const [x1, y1, x2, y2] = [s.x1 * W, s.y1 * H, s.x2 * W, s.y2 * H];
@@ -416,24 +419,48 @@ async function videoScreen(id, alive) {
   const rest = document.createElement('div'); main.append(rest);
   const save = () => put('videos', rec);
   const draw = () => {
-    const m = rec.marks, tempo = m.address != null && m.top > m.address && m.impact > m.top ? (m.top - m.address) / (m.impact - m.top) : null;
-    const issues = issuesNow(), list = CHECKS[rec.angle], done = list.filter(c => rec.checks[c.id]).length, first = fixFirst(rec.angle, rec.checks, issues);
+    const m = rec.marks, issues = issuesNow(), list = CHECKS[rec.angle], done = list.filter(c => rec.checks[c.id]).length, first = fixFirst(rec.angle, rec.checks, issues);
+    const res = rec.pose ? analyseSwing(rec, S.height, issues) : null, f = res?.fix?.advice;
     rest.innerHTML = `
-    <h2>Draw</h2><div class="row"><button data-tool="line" aria-pressed="${tool === 'line'}"${tool === 'line' ? ' class="go"' : ''}>Line</button><button data-tool="circle" aria-pressed="${tool === 'circle'}"${tool === 'circle' ? ' class="go"' : ''}>Circle</button><button id="undo"${rec.shapes.length ? '' : ' disabled'}>Undo</button></div><p class="mute" style="margin-top:8px">${tool ? `Drag on the video to draw a ${tool}.` : 'Lines show their angle from vertical.'}</p>
-    <h2>Key positions</h2><p class="mute">Find each moment in the video, then save it here. Tap it again to jump back.</p>
-    <div class="g2">${PHASES.map(([k, n]) => `<button data-phase="${k}"${m[k] != null ? ' class="go"' : ''}>${m[k] != null ? `${n} ${m[k].toFixed(2)} s` : `Save ${n.toLowerCase()}`}</button>`).join('')}</div>
+    <h2>Camera angle</h2><div class="seg" role="group" aria-label="Camera angle">${Object.entries(ANGLES).map(([a, n]) => `<button data-angle="${a}" aria-pressed="${a === rec.angle}">${n.name}</button>`).join('')}</div>
+    <p class="mute" style="margin-top:10px">${ANGLES[rec.angle].how}</p>
+    <div class="g2"><label>Club<select id="s-club">${options(CLUBS, rec.club)}</select></label><label>Your height, cm<input id="s-height" inputmode="numeric" value="${S.height ?? ''}"></label></div>
+    <p style="margin-top:14px"><button class="${res ? '' : 'go '}big" id="analyse">${res ? 'Analyse again' : 'Analyse swing'}</button></p>
+    ${res ? `${res.notes.map(n => `<p class="note">${esc(n)}</p>`).join('')}
+    ${f ? `<section class="focus"><span class="k">Fix this first</span><h2>${esc(f.fix)}</h2><p>${esc(f.why)}</p>${res.fix.link ? '<p>Your latest shot data points the same way.</p>' : ''}<ol class="drills">${f.drills.map(d => `<li>${esc(d)}</li>`).join('')}</ol></section>` : res.seen ? '<section class="focus"><span class="k">Compared with good players</span><h2>Every measured check is in range</h2><p>Keep the drill from your session plan.</p></section>' : ''}
+    ${res.strengths.length ? `<h2>Strong points</h2><p>${res.strengths.map(c => `${esc(c.name)}: ${valueText(c)}`).join('<br>')}</p>` : ''}
+    <h2>You and good players</h2>${res.checks.map(c => `<div class="cmp"><div class="grow"><b>${esc(c.name)}</b>${m[c.at] != null ? ` <button class="txt see" data-jump="${c.at}">See it</button>` : ''}<br><span class="mute">Good players ${checkText(c)}</span></div><div class="you"><b>${valueText(c)}</b>${c.level ? `<br><span class="lv ${c.level}">${LEVEL[c.level].mark} ${LEVEL[c.level].word}</span>` : ''}</div></div>`).join('')}
+    <details><summary>Where the good-player ranges come from</summary>${res.checks.map(c => `<p><b>${esc(c.name)}.</b> ${c.basis}. ${esc(c.src)}.</p>`).join('')}<p>Tour data comes from 3D sensors or multi-camera systems. This app uses one phone camera, so treat small differences as normal. It does not measure hip turn, club face or club path.</p></details>
+    <div class="row" style="margin-top:18px"><button class="go" id="coach">Make coach video</button><button id="report">Share report</button><button id="lines" aria-pressed="${body}">${body ? 'Hide lines' : 'Show lines'}</button></div>` : ''}
+    <h2>Key positions</h2><p class="mute">${res ? 'The app found these. If one is off, tap it, move the video with the frame buttons, then tap Move here.' : 'Analyse swing finds these for you. You can also find each moment in the video and save it here.'}</p>
+    ${PHASES.map(([k, n]) => `<div class="pos"><button data-phase="${k}"${m[k] != null ? '' : ' disabled'}>${n}${m[k] != null ? ` ${m[k].toFixed(2)} s` : ''}</button><button data-set="${k}">${m[k] != null ? 'Move here' : 'Set here'}</button></div>`).join('')}
     ${Object.keys(m).length ? '<button class="txt" id="clearmarks">Clear positions</button>' : ''}
-    ${tempo ? `<p>Tempo ${tempo.toFixed(1)} to 1, backswing to downswing. Many good players are close to 3 to 1. This is only right if the whole clip runs at one speed.</p>` : ''}
-    <h2>Check your swing</h2><div class="seg" role="group" aria-label="Camera angle">${Object.keys(CHECKS).map(a => `<button data-angle="${a}" aria-pressed="${a === rec.angle}">${a === 'Down the line' ? 'From behind' : 'From the front'}</button>`).join('')}</div>
-    <p class="mute" style="margin-top:10px">Watch the video and answer each one. The app then picks what to fix first, using your latest shot data too.</p>
-    ${list.map(c => `<div class="q"><p>${esc(c.q)}${m[c.at] != null ? ` <button class="txt" style="min-height:0;padding:2px 4px" data-jump="${c.at}">See it</button>` : ''}</p><div class="seg" role="group">${[['ok', 'Yes'], ['work', 'No'], ['na', 'Can’t tell']].map(([k, n]) => `<button data-q="${c.id}" data-v="${k}" aria-pressed="${rec.checks[c.id] === k}">${n}</button>`).join('')}</div></div>`).join('')}
-    ${first ? `<section class="focus"><span class="k">Fix this first</span><h2>${esc(first.fix)}</h2><p>${esc(first.how)}</p></section>` : done === list.length ? `<section class="focus"><span class="k">From your answers</span><h2>${list.some(c => rec.checks[c.id] === 'ok') ? 'Nothing stands out' : 'Not enough to go on'}</h2><p>${list.some(c => rec.checks[c.id] === 'ok') ? 'Keep the drill from your session plan.' : 'Film again with your whole body, the club and the ball in view.'}</p></section>` : ''}
-    ${videoFooter(rec)}`;
+    <p class="mute">Tempo is only right if the whole clip runs at one speed.</p>
+    <h2>Draw</h2><div class="row"><button data-tool="line" aria-pressed="${tool === 'line'}"${tool === 'line' ? ' class="go"' : ''}>Line</button><button data-tool="circle" aria-pressed="${tool === 'circle'}"${tool === 'circle' ? ' class="go"' : ''}>Circle</button><button id="undo"${rec.shapes.length ? '' : ' disabled'}>Undo</button></div><p class="mute" style="margin-top:8px">${tool ? `Drag on the video to draw a ${tool}.` : 'Lines show their angle from vertical.'}</p>
+    <h2>Check by eye</h2><p class="mute">For things the camera tracking cannot judge, such as grip, aim and club position. Watch the video and answer each one.</p>
+    ${list.map(c => `<div class="q"><p>${esc(c.q)}${m[c.at] != null ? ` <button class="txt see" data-jump="${c.at}">See it</button>` : ''}</p><div class="seg" role="group">${[['ok', 'Yes'], ['work', 'No'], ['na', 'Can’t tell']].map(([k, n]) => `<button data-q="${c.id}" data-v="${k}" aria-pressed="${rec.checks[c.id] === k}">${n}</button>`).join('')}</div></div>`).join('')}
+    ${first ? `<div class="empty"><h3>From your answers: ${esc(first.fix)}</h3><p style="margin-top:6px">${esc(first.how)}</p></div>` : done === list.length ? `<div class="empty"><h3>From your answers: ${list.some(c => rec.checks[c.id] === 'ok') ? 'nothing stands out' : 'not enough to go on'}</h3></div>` : ''}
+    ${videoFooter(rec, false)}`;
     wireFooter(rec, P, 'swings');
+    $('#s-club').onchange = e => { rec.club = e.target.value; save(); draw(); };
+    $('#s-height').onchange = async e => { const h = Math.round(Number(e.target.value)); if (!(h >= 100 && h <= 230)) { e.target.value = S.height ?? ''; return toast('Enter your height in cm, such as 170.'); } S.height = h; await put('kv', { id: 'height', v: h }); if (rec.pose) draw(); };
+    $('#analyse').onclick = async () => { if (!S.height) { $('#s-height').focus(); return toast('Enter your height first. It turns the picture into centimetres.'); } if (await trackSwing(rec, P)) { await save(); P.seek(rec.marks.address ?? rec.marks.top); scrollTo({ top: 0, behavior: 'smooth' }); } if (alive()) { P.paint(); draw(); } };
+    if (res) {
+      $('#coach').onclick = () => coachVideo(rec, P, res);
+      $('#report').onclick = async () => { const f = await reportFile(rec, res); if (f) shareFile(f); };
+      $('#lines').onclick = () => { body = !body; P.paint(); draw(); };
+    }
     P.stage.classList.toggle('view', !tool);
     rest.querySelectorAll('[data-tool]').forEach(b => b.onclick = () => { tool = tool === b.dataset.tool ? '' : b.dataset.tool; draw(); });
     $('#undo').onclick = () => { rec.shapes.pop(); save(); P.paint(); draw(); };
-    rest.querySelectorAll('[data-phase]').forEach(b => b.onclick = () => { const k = b.dataset.phase; if (m[k] != null) return P.seek(m[k]); m[k] = P.v.currentTime; save(); draw(); });
+    rest.querySelectorAll('[data-phase]').forEach(b => b.onclick = () => { P.seek(m[b.dataset.phase]); scrollTo({ top: 0, behavior: 'smooth' }); });
+    rest.querySelectorAll('[data-set]').forEach(b => b.onclick = async () => {
+      const k = b.dataset.set, t = P.v.currentTime, order = PHASES.map(x => x[0]), i = order.indexOf(k);
+      if (order.some((o, j) => m[o] != null && (j < i && m[o] >= t || j > i && m[o] <= t))) return toast('The positions must run in order: address, top, impact, finish.');
+      m[k] = t; P.pause();
+      if (rec.pose) { try { await poseHere(rec, P); if (rec.stills) rec.stills[k] = still(rec, P, t); } catch (e) { console.error(e); } }
+      await save(); if (alive()) draw();
+    });
     if ($('#clearmarks')) $('#clearmarks').onclick = () => { rec.marks = {}; save(); draw(); };
     rest.querySelectorAll('[data-jump]').forEach(b => b.onclick = () => { P.seek(m[b.dataset.jump]); scrollTo({ top: 0, behavior: 'smooth' }); });
     rest.querySelectorAll('[data-angle]').forEach(b => b.onclick = () => { rec.angle = b.dataset.angle; save(); draw(); });
@@ -444,6 +471,64 @@ async function videoScreen(id, alive) {
   P.cv.onpointermove = e => { if (!live) return; [live.x2, live.y2] = pos(e); P.paint(); };
   P.cv.onpointerup = P.cv.onpointercancel = () => { if (!live) return; if (Math.hypot(live.x2 - live.x1, live.y2 - live.y1) > 0.02) { rec.shapes.push(live); save(); } live = null; P.paint(); draw(); };
   draw();
+}
+
+/* ---------- body tracking for swings ---------- */
+function workSheet(text) {
+  const el = document.createElement('div'), w = { el, stop: false };
+  el.className = 'sheet'; el.innerHTML = `<p id="say" role="status">${esc(text)}</p><div class="bar" style="width:240px"><i></i></div><button id="x">Cancel</button>`; document.body.append(el);
+  el.querySelector('#x').onclick = () => { w.stop = true; };
+  w.show = (t, part) => { if (t) el.querySelector('#say').textContent = t; el.querySelector('i').style.width = part * 100 + '%'; };
+  return w;
+}
+/** Two passes: a quick look at the whole clip to find the swing, then a close look at the swing itself. */
+async function trackSwing(rec, P) {
+  P.pause();
+  const w = workSheet('Getting body tracking ready…'), v = P.v; stayAwake(true);
+  try {
+    if (!await poseReady()) { w.show('Downloading body tracking, 24 MB. This happens once and needs internet.', 0); try { await getPose(); } catch { toast('Body tracking could not be downloaded. Connect to the internet once and try again.'); return false; } }
+    const look = await tracker(), frames = new Map(), scan = async (ts, text, from, to) => {
+      for (const [i, t] of ts.entries()) { if (w.stop) return false; await seekTo(v, t); const f = look(v, v.currentTime); if (f) frames.set(f.t, f); w.show(i ? '' : text, from + (to - from) * (i + 1) / ts.length); if (i % 4 === 0) await wait(0); }
+      return true;
+    };
+    const aspect = v.videoWidth / v.videoHeight, sorted = () => [...frames.values()].sort((a, b) => a.t - b.t), n = Math.round(Math.min(240, Math.max(60, v.duration / 0.12)));
+    if (!await scan(Array.from({ length: n }, (_, i) => (i + 0.5) / n * v.duration), 'Looking for your swing…', 0, 0.5)) return false;
+    const rough = findPhases(sorted(), aspect);
+    if (!rough) { toast(frames.size < n * 0.3 ? 'Your body could not be seen clearly. Film with your whole body in view and good light.' : 'No full swing was found. Use a clip with one whole swing, from address to finish.'); return false; }
+    if (!await scan(closeUp(rough, v.duration, P.fps), 'Measuring your swing…', 0.5, 0.95)) return false;
+    const all = sorted(), down = rough.impact - rough.top, near = all.filter(f => f.t >= rough.start - down * 1.5 && f.t <= rough.end + down), found = findPhases(near, aspect) || rough;
+    rec.pose = { aspect, frames: near }; rec.marks = Object.fromEntries(PHASES.filter(([k]) => found[k] != null).map(([k]) => [k, found[k]])); rec.stills = {};
+    for (const [k] of PHASES) if (rec.marks[k] != null) { await seekTo(v, rec.marks[k]); rec.stills[k] = still(rec, P, rec.marks[k]); }
+    return true;
+  } catch (e) { console.error(e); toast('The swing could not be analysed on this phone.'); return false; }
+  finally { w.el.remove(); if (!clock.end) stayAwake(false); }
+}
+/** Tracks the frame on screen when a position is moved to it. */
+async function poseHere(rec, P) {
+  const f = (await tracker())(P.v, P.v.currentTime); if (!f) return;
+  rec.pose.frames = [...rec.pose.frames.filter(x => x.t !== f.t), f].sort((a, b) => a.t - b.t);
+}
+/** A small picture of the golfer with the body lines, for the report. */
+function still(rec, P, t) {
+  const v = P.v, pts = rec.pose.frames.flatMap(f => Object.values(f.p)), xs = pts.map(p => p[0] * v.videoWidth).sort((a, b) => a - b), ys = pts.map(p => p[1] * v.videoHeight).sort((a, b) => a - b), q = (a, k) => a[Math.floor((a.length - 1) * k)];
+  const x0 = q(xs, 0.005), x1 = q(xs, 0.995), y0 = q(ys, 0.005), y1 = q(ys, 0.995), h = Math.min(v.videoHeight, Math.max((y1 - y0) * 1.25, (x1 - x0) * 1.2 * 4 / 3)), w = h * 3 / 4;
+  const x = (x0 + x1 - w) / 2, y = Math.max(0, Math.min(v.videoHeight - h, (y0 + y1 - h) / 2)), c = document.createElement('canvas'), k = 640 / h; c.width = 480; c.height = 640;
+  const g = c.getContext('2d'); g.fillStyle = '#1d2924'; g.fillRect(0, 0, 480, 640); g.drawImage(v, -x * k, -y * k, v.videoWidth * k, v.videoHeight * k);
+  drawBody(g, rec, t, -x * k, -y * k, v.videoWidth * k, v.videoHeight * k, false);
+  return c.toDataURL('image/jpeg', 0.8);
+}
+async function reportFile(rec, res, name = `golf-swing-report-${rec.date}`) {
+  try {
+    const pics = await Promise.all(PHASES.slice(0, 3).map(async ([k, n]) => { const src = rec.stills?.[k]; if (!src) return [n, null]; const i = new Image(); i.src = src; await i.decode(); return [n, i]; }));
+    const b = await new Promise(ok => drawReport(rec, res, pics, fd(rec.date)).toBlob(ok, 'image/jpeg', 0.9));
+    return new File([b], `${name}.jpg`, { type: 'image/jpeg' });
+  } catch (e) { console.error(e); toast('The report could not be made.'); return null; }
+}
+/** The clip with body lines and hand path, and a panel below so nothing covers the swing. */
+function coachVideo(rec, P, res) {
+  const v = P.v, m = rec.marks, s = Math.min(1, 1440 / Math.max(v.videoWidth, v.videoHeight)), vw = Math.round(v.videoWidth * s), vh = Math.round(v.videoHeight * s), W = Math.max(vw, Math.round(vh * 0.5)), ph = Math.round(W * (0.09 + 0.062 * res.seen)), x = (W - vw) / 2;
+  return recordVideo(P, { name: `golf-swing-${rec.date}`, width: W, height: vh + ph, from: Math.max(0, (m.address ?? m.top) - 0.5), end: (m.finish ?? m.impact) + 1.5,
+    frame: (g, t) => { g.fillStyle = '#101815'; g.fillRect(0, 0, W, vh); g.drawImage(v, x, 0, vw, vh); drawBody(g, rec, t, x, 0, vw, vh); drawPanel(g, rec, res, t, 0, vh, W, ph); } });
 }
 
 /* ---------- shot tracer ---------- */
@@ -576,19 +661,22 @@ async function traceScreen(id, alive) {
   rebuild(); draw();
 }
 
-/** Plays the clip onto a canvas with the line on top and records it on the phone. */
-async function exportVideo(rec, P, curve, zero) {
+function exportVideo(rec, P, curve, zero) {
+  const v = P.v, s = Math.min(1, 1920 / Math.max(v.videoWidth, v.videoHeight)), W = v.videoWidth * s, H = v.videoHeight * s;
+  return recordVideo(P, { name: `golf-shot-${rec.date}`, width: W, height: H, from: Math.max(0, zero - 2), end: zero + (curve?.T || 0) + 1,
+    frame: (g, t, w, h) => { g.drawImage(v, 0, 0, w, h); drawTrace(g, curve, t - zero, { x: rec.trace.tee.x * w, y: rec.trace.tee.y * h }, w, rec.trace.colour); } });
+}
+/** Plays the clip onto a canvas, with drawings on top, and records it on the phone. */
+async function recordVideo(P, { name, width, height, from, end, frame: paint }) {
   const C = document.createElement('canvas');
-  if (!window.MediaRecorder || !C.captureStream) return toast('This iPhone version cannot make the video. Use Watch trace with screen recording instead.');
+  if (!window.MediaRecorder || !C.captureStream) return toast('This iPhone version cannot make the video. Use screen recording instead.');
   P.pause();
-  const v = P.v, s = Math.min(1, 1920 / Math.max(v.videoWidth, v.videoHeight));
-  C.width = Math.round(v.videoWidth * s / 2) * 2; C.height = Math.round(v.videoHeight * s / 2) * 2;
+  const v = P.v; C.width = Math.round(width / 2) * 2; C.height = Math.round(height / 2) * 2;
   const g = C.getContext('2d'), sheet = document.createElement('div'); sheet.className = 'sheet';
   sheet.innerHTML = '<p>Making the video. Keep the app open.</p><button id="x">Cancel</button>'; sheet.prepend(C); document.body.append(sheet);
   let stop = false; sheet.querySelector('#x').onclick = () => { stop = true; };
-  const from = Math.max(0, zero - 2), end = zero + (curve?.T || 0) + 1;
   await seekTo(v, from);
-  const frame = t => { g.drawImage(v, 0, 0, C.width, C.height); drawTrace(g, curve, t - zero, { x: rec.trace.tee.x * C.width, y: rec.trace.tee.y * C.height }, C.width, rec.trace.colour); };
+  const frame = t => paint(g, t, C.width, C.height);
   frame(from);
   const type = ['video/mp4;codecs=avc1.640028', 'video/mp4', 'video/webm'].find(t => MediaRecorder.isTypeSupported(t));
   let file = null;
@@ -601,7 +689,7 @@ async function exportVideo(rec, P, curve, zero) {
     await new Promise(ok => { const f = now => { if (v.ended) over += (now - last) / 1000; last = now; const t = v.currentTime + over; frame(t); if (stop || t >= end && (v.ended || t > end + 1)) ok(); else requestAnimationFrame(f); }; requestAnimationFrame(f); });
     v.pause(); mr.stop(); await done;
     const base = type.split(';')[0];
-    if (!stop && chunks.length) file = new File(chunks, `golf-shot-${rec.date}.${base.endsWith('mp4') ? 'mp4' : 'webm'}`, { type: base });
+    if (!stop && chunks.length) file = new File(chunks, `${name}.${base.endsWith('mp4') ? 'mp4' : 'webm'}`, { type: base });
   } catch (e) { console.error(e); toast('The video could not be made on this phone.'); }
   if (!file) { v.pause(); sheet.remove(); return; }
   sheet.innerHTML = '<h2 style="margin:0">Your video is ready</h2><p>Tap Share, then Save Video to keep it in Photos.</p><div class="row"><button class="go" id="s">Share</button><button id="c">Close</button></div>';
@@ -611,7 +699,7 @@ async function exportVideo(rec, P, curve, zero) {
 /* ---------- vault: files go to the share sheet, and only when the button is tapped ---------- */
 const VAULT_FOLDER = 'Your vault > Golf > App Sync';
 // What a record looked like when it was last saved, so later edits show up as new.
-const print = r => { const { vaultName, vaultPrint, vaultVideo, thumb, fps, ...rest } = r; return JSON.stringify(rest); };
+const print = r => { const { vaultName, vaultPrint, vaultVideo, thumb, fps, pose, stills, ...rest } = r; return JSON.stringify(rest); };
 const records = () => [...S.sessions.map(r => ({ r, store: 'sessions', type: 'session' })), ...S.rounds.map(r => ({ r, store: 'rounds', type: 'round' })), ...S.videos.map(r => ({ r, store: 'videos', type: 'video' }))];
 const unsaved = () => records().filter(x => x.r.vaultPrint !== print(x.r));
 async function vaultScreen(_, alive) {
@@ -623,7 +711,7 @@ async function vaultScreen(_, alive) {
   for (const v of S.videos) { const f = await get('files', v.id); if (f) files.set(v.id, f); }
   if (!alive()) return;
   const ext = v => (files.get(v.id)?.name.match(/\.(mov|mp4|m4v|webm)$/i)?.[0] || '.mov').toLowerCase();
-  const text = ({ r, type }) => type === 'session' ? sessionNote(r, S.targets) : type === 'round' ? roundNote(r, ROUND) : videoNote(r, issuesNow(), r.vaultName + ext(r));
+  const text = ({ r, type }) => type === 'session' ? sessionNote(r, S.targets) : type === 'round' ? roundNote(r, ROUND) : videoNote(r, issuesNow(), r.vaultName + ext(r), r.pose ? analyseSwing(r, S.height, issuesNow()) : null);
   const count = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
   const mb = v => (files.get(v.id)?.blob.size || 0) / 1e6;
   main.innerHTML = `<p>Nothing is sent until you tap a button here. You need internet for this step.</p>
@@ -631,8 +719,12 @@ async function vaultScreen(_, alive) {
   ${records().length > todo.length ? '<button class="txt" id="again">Save every note again</button>' : ''}
   <h2>2. Videos</h2>${vids.length ? `<p class="mute">Videos are large, so send them on Wi-Fi, one at a time.</p>${vids.map(v => `<div class="item row"><span class="grow"><b>${esc(v.vaultName)}</b><br><span class="mute">${mb(v) ? `${mb(v).toFixed(0)} MB` : 'No longer on this phone'}</span></span><button data-send="${v.id}"${mb(v) ? '' : ' disabled'}>Save</button></div>`).join('')}` : `<p>${S.videos.length ? 'All videos are saved.' : 'No videos yet.'}</p>`}
   <div class="empty"><h3>Where to save</h3><p style="margin-top:6px">When the share list opens, choose <b>Save to Files</b>, then Google Drive, then the App Sync folder inside your vault’s golf folder:</p><p><b>${esc(VAULT_FOLDER)}</b></p><p>Put videos in its <b>Videos</b> folder. If iPhone says a note already exists, choose Replace.</p></div>`;
+  const pics = new Map();
+  const drawn = async list => { for (const { r } of list) if (r.pose && !pics.has(r.id)) pics.set(r.id, await reportFile(r, analyseSwing(r, S.height, issuesNow()), `${r.vaultName} report`)); };
+  await drawn(records()); if (!alive()) return;       // made beforehand, because iPhone only opens the share list straight after a tap
   const send = async list => {
-    const make = type => list.map(x => new File([text(x)], `${x.r.vaultName}.md`, { type }));
+    const reports = list.map(x => pics.get(x.r.id)).filter(Boolean);
+    const make = type => [...list.map(x => new File([text(x)], `${x.r.vaultName}.md`, { type })), ...reports];
     const marks = list.map(x => print(x.r));
     const kind = ['text/markdown', 'text/plain'].find(t => navigator.canShare?.({ files: make(t) }));
     if (kind) { try { await navigator.share({ files: make(kind) }); } catch (e) { if (e.name !== 'AbortError') toast('The share list could not open. Try again.'); return; } }
@@ -703,17 +795,19 @@ function tempoScreen() {
 
 /* ---------- settings ---------- */
 const TARGETS = [['ftp', 'Face to path, ± °'], ['pathMin', 'Club path from, °'], ['pathMax', 'Club path to, °'], ['sdWood', 'Carry spread, driver and woods, ± m'], ['sdIron', 'Carry spread, irons, ± m'], ['sdWedge', 'Carry spread, wedges, ± m']];
-async function offlineReady() { try { const reg = await navigator.serviceWorker?.getRegistration(); const ks = await caches.keys(); return !!reg?.active && ks.some(k => k.startsWith('golf-kit-')); } catch { return false; } }
+async function offlineReady() { try { const reg = await navigator.serviceWorker?.getRegistration(); const ks = await caches.keys(); return !!reg?.active && ks.some(k => k.startsWith('golf-kit-') && k !== POSE_CACHE); } catch { return false; } }
 async function settingsScreen(_, alive) {
   head('Settings', 'plan');
-  const ok = await offlineReady(), est = await navigator.storage?.estimate?.().catch(() => null), kept = await navigator.storage?.persisted?.().catch(() => false);
+  const ok = await offlineReady(), pose = await poseReady(), est = await navigator.storage?.estimate?.().catch(() => null), kept = await navigator.storage?.persisted?.().catch(() => false);
   if (!alive()) return;
   main.innerHTML = `<div class="empty"><h3>${ok ? 'Ready to use without internet' : 'Not ready for offline use yet'}</h3><p style="margin-top:6px">${ok ? 'The whole app is saved on this phone. Test it once in Airplane Mode.' : 'Stay online and open the app again in a few seconds.'}</p></div>
+  <div class="empty"><h3>${pose ? 'Body tracking is saved on this phone' : 'Body tracking is not on this phone yet'}</h3><p style="margin-top:6px">${pose ? 'Swing analysis works without internet.' : 'It is a one-time 24 MB download, then swing analysis works without internet.'}</p>${pose ? '' : '<button class="go" id="pose">Download now</button>'}</div>
   <h2>Storage</h2><p>${est ? `${(est.usage / 1e6).toLocaleString('en-GB', { maximumFractionDigits: 0 })} MB used, with room for about ${((est.quota - est.usage) / 1e9).toFixed(1)} GB. ` : ''}${kept ? 'iPhone has agreed to keep this data.' : 'iPhone may clear this data if the phone runs low on space.'} Keep your original videos in Photos.</p>
   <h2>Vault</h2><p class="mute">Send your notes and videos to your Obsidian vault, only when you choose.</p><a class="btn go" href="#vault" style="text-decoration:none">Save to vault</a>
   <h2>Backup</h2><p class="mute">Saves sessions, rounds, notes and drawings to one file. Videos are not included: share those one at a time from their own page.</p><div class="row"><button class="go" id="bk">Save backup</button><label class="btn">Restore backup<input type="file" id="rs" accept="application/json,.json"></label></div>
   <h2>Targets</h2><form id="t" class="stack">${TARGETS.map(([k, n]) => `<label>${n}<input name="${k}" value="${S.targets[k]}" inputmode="text"></label>`).join('')}<div class="row"><button class="go">Save targets</button></div></form>
   <h2>Privacy</h2><p>Your videos and shot data stay on this phone. They leave it only when you tap Share or Save to vault yourself.</p>`;
+  if ($('#pose')) $('#pose').onclick = async e => { e.target.disabled = true; e.target.textContent = 'Downloading…'; try { await getPose(); } catch { toast('The download did not finish. Check your internet and try again.'); } if (alive()) route(); };
   $('#bk').onclick = async () => {
     const data = { app: 'golf-kit', version: 1, sessions: await all('sessions'), videos: await all('videos'), rounds: await all('rounds'), kv: await all('kv') };
     if (await shareFile(new File([JSON.stringify(data)], `golf-kit-backup-${today()}.json`, { type: 'application/json' }))) toast('Backup file made.');
@@ -739,5 +833,5 @@ async function settingsScreen(_, alive) {
 addEventListener('hashchange', route);
 addEventListener('unhandledrejection', e => { console.error(e.reason); toast('Something went wrong. Your saved data is safe.'); });
 document.addEventListener('visibilitychange', () => { if (!document.hidden && (clock.end || metro.playing)) stayAwake(true); });
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(console.error);
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').then(() => navigator.serviceWorker.ready).then(async () => { if (!await poseReady()) await getPose(); }).catch(console.warn);
 try { await load(); await route(); } catch (e) { console.error(e); main.innerHTML = '<div class="empty"><h3>The app could not open its storage</h3><p>Turn off Private Browsing, or close and open the app again.</p></div>'; }

@@ -68,4 +68,11 @@ svg.chart{display:block;width:100%;height:230px;margin-top:8px;touch-action:pan-
 .dots i{width:18px;height:18px;border-radius:50%;background:var(--rule)}
 .dots i.on{animation:beat .4s ease-out}.dots i.hi{--c:var(--trace)}
 @keyframes beat{0%{background:var(--c,var(--green));transform:scale(1.7)}100%{background:var(--rule);transform:none}}
+details{margin-top:14px;font-size:15px}summary{color:var(--green);font-weight:600;padding:12px 0;cursor:pointer}
+.note{background:#fff1ea;border-radius:10px;padding:12px 14px}
+.see{min-height:0;padding:2px 4px}
+.drills{margin:12px 0 0;padding:12px 0 0 20px;border-top:1px solid #ffffff40}.drills li{margin-bottom:8px}
+.cmp{display:flex;gap:12px;align-items:center;border-top:1px solid var(--rule);padding:12px 0}.cmp .grow{flex:1}.you{text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
+.lv{font-weight:700;font-size:15px}.lv.good{color:#14703a}.lv.close{color:#8a5a00}.lv.work{color:var(--bad)}
+.pos{display:grid;grid-template-columns:1fr 130px;gap:10px;margin-bottom:10px}
 @media(prefers-reduced-motion:reduce){@keyframes beat{0%{background:var(--c,var(--green))}100%{background:var(--rule)}}}
