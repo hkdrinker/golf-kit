@@ -4,6 +4,7 @@ import { nameFor, sessionNote, roundNote, videoNote } from './vault.js';
 import { metro, start as metroStart, stop as metroStop, setVolume, clampBpm, MIN, MAX } from './metronome.js';
 import { APP, ANALYSIS, ANGLES, LEVEL, PHASES, findPhases, closeUp, analyseSwing, checkText, valueText, drawBody, drawPanel, PANEL, drawReport, steady, handAt, clubSeen } from './swing.js';
 import { findStrike, followClub } from './club.js';
+import { HELP, showFigure } from './figure.js';
 import { POSE_CACHE, poseReady, getPose, tracker } from './pose.js';
 import { movingSpots, findFlight, buildCurve, drawTrace } from './tracer.js';
 
@@ -306,6 +307,9 @@ async function makeThumb(file) {
 /** iPhone may not load a frame until the video has been told to play once. */
 const prime = async v => { try { await v.play(); v.pause(); } catch { /* the first tap on Play will do it */ } };
 const once = (el, ev, ms) => new Promise((ok, no) => { const t = setTimeout(() => no(new Error(ev + ' timed out')), ms); el.addEventListener(ev, () => { clearTimeout(t); ok(); }, { once: true }); });
+/** Middle of the video frame that is on screen now. While playing, currentTime can be a frame or two away from it, and the lines would run apart from the golfer. */
+const shownTime = (v, fps) => v.paused || v.shown == null || Math.abs(v.shown - v.currentTime) > 0.2 ? v.currentTime : v.shown + 0.5 / (fps || 30);
+const watchFrames = v => { const f = (_, m) => { v.shown = m.mediaTime; v.requestVideoFrameCallback(f); }; v.requestVideoFrameCallback?.(f); };
 async function seekTo(v, t) {
   t = Math.max(0, Math.min(t, (v.duration || 1e9) - 0.001));
   if (Math.abs(v.currentTime - t) > 0.0005) { const p = once(v, 'seeked', 2000).catch(() => {}); v.currentTime = t; await p; }
@@ -340,6 +344,7 @@ async function player(rec, { onPaint, speeds = [1, 0.5, 0.25, 0.1], alive }) {
   <div class="ctl"><button data-a="back" aria-label="One frame back">− frame</button><button class="go" data-a="play">Play</button><button data-a="fwd" aria-label="One frame forward">+ frame</button><button data-a="rate" aria-label="Playback speed">1×</button></div><div class="time"></div>`;
   main.prepend(box);
   const v = box.querySelector('video'), cv = box.querySelector('canvas'), bar = box.querySelector('.scrub'), q = a => box.querySelector(`[data-a=${a}]`);
+  watchFrames(v);
   const P = { box, v, cv, file: f, fps: rec.fps || 30, stage: box.querySelector('.stage'), extra: 0, speed: 1, over: 0 };
   let raf = 0, dead = false, dpr = Math.min(3, devicePixelRatio || 1);
   P.fit = () => {
@@ -348,7 +353,7 @@ async function player(rec, { onPaint, speeds = [1, 0.5, 0.25, 0.1], alive }) {
     cv.style.left = r.left - s.left + 'px'; cv.style.top = r.top - s.top + 'px'; cv.style.width = r.width + 'px'; cv.style.height = r.height + 'px';
     cv.width = Math.round(r.width * dpr); cv.height = Math.round(r.height * dpr); P.paint();
   };
-  P.paint = () => { if (dead) return; const g = cv.getContext('2d'); g.clearRect(0, 0, cv.width, cv.height); onPaint?.(g, cv.width, cv.height, v.currentTime + P.over); };
+  P.paint = () => { if (dead) return; const g = cv.getContext('2d'); g.clearRect(0, 0, cv.width, cv.height); onPaint?.(g, cv.width, cv.height, shownTime(v, P.fps) + P.over); };
   const label = () => { box.querySelector('.time').textContent = `${v.currentTime.toFixed(2)} s of ${(v.duration || 0).toFixed(2)} s`; q('play').textContent = v.paused && !P.running ? 'Play' : 'Pause'; };
   P.sync = () => { bar.value = v.duration ? v.currentTime / v.duration * 1000 : 0; label(); P.paint(); };
   let lastT = 0;
@@ -432,7 +437,7 @@ async function videoScreen(id, alive) {
     ${res ? `${res.notes.map(n => `<p class="note">${esc(n)}</p>`).join('')}
     ${f ? `<section class="focus"><span class="k">Fix this first</span><h2>${esc(f.fix)}</h2><p>${esc(f.why)}</p>${res.fix.link ? '<p>Your latest shot data points the same way.</p>' : ''}<ol class="drills">${f.drills.map(d => `<li>${esc(d)}</li>`).join('')}</ol></section>` : res.seen ? '<section class="focus"><span class="k">Compared with good players</span><h2>Every measured check is in range</h2><p>Keep the drill from your session plan.</p></section>' : ''}
     ${res.strengths.length ? `<h2>Strong points</h2><p>${res.strengths.map(c => `${esc(c.name)}: ${valueText(c)}`).join('<br>')}</p>` : ''}
-    <h2>You and good players</h2><div class="tiles">${res.checks.map(c => `<div class="tile ${c.level || ''}"><b>${esc(c.name)}</b><strong>${valueText(c)}</strong>${c.level ? `<span class="lv ${c.level}">${LEVEL[c.level].mark} ${LEVEL[c.level].word}</span>` : ''}<span class="rng">Good: ${checkText(c)}</span>${m[c.at] != null ? `<button class="txt see" data-jump="${c.at}">See it</button>` : ''}</div>`).join('')}</div>
+    <h2>You and good players</h2><p class="mute">Tap a card to see what it means and how to fix it.</p><div class="tiles">${res.checks.map(c => `<div class="tile ${c.level || ''}" data-help="${c.id}"><b>${esc(c.name)}</b><strong>${valueText(c)}</strong>${c.level ? `<span class="lv ${c.level}">${LEVEL[c.level].mark} ${LEVEL[c.level].word}</span>` : ''}<span class="rng">Good: ${checkText(c)}</span><button class="txt why" aria-label="Explain ${esc(c.name)}">What is this?</button>${m[c.at] != null ? `<button class="txt see" data-jump="${c.at}">See it</button>` : ''}</div>`).join('')}</div>
     <details><summary>Where the good-player ranges come from</summary>${res.checks.map(c => `<p><b>${esc(c.name)}.</b> ${c.basis}. ${esc(c.src)}.</p>`).join('')}<p>Tour data comes from 3D sensors or multi-camera systems. This app uses one phone camera, so treat small differences as normal. It does not measure hip turn, club face or club path.</p></details>
     <div class="row" style="margin-top:18px"><button class="go" id="coach">Make coach video</button><button id="report">Share report</button><button id="lines" aria-pressed="${body}">${body ? 'Hide lines' : 'Show lines'}</button></div>
     <h2>Club head path</h2><p class="mute">${rec.pose.club ? (clubSeen(rec) < 0.6 ? 'The club head was hard to see in parts of this video, so check the line. ' : '') + 'Blue is the backswing and orange is the downswing. A dashed line is worked out, not seen. If a point is wrong, pause there, tap Fix club head, then tap the club head in the video.' : 'Tap Analyse again to add the club head path to this swing.'}</p>
@@ -466,7 +471,10 @@ async function videoScreen(id, alive) {
       await save(); if (alive()) draw();
     });
     if ($('#clearmarks')) $('#clearmarks').onclick = () => { rec.marks = {}; save(); draw(); };
-    rest.querySelectorAll('[data-jump]').forEach(b => b.onclick = () => { P.seek(m[b.dataset.jump]); scrollTo({ top: 0, behavior: 'smooth' }); });
+    const jump = k => { P.seek(m[k]); scrollTo({ top: 0, behavior: 'smooth' }); }, help = id => { const c = shown?.checks.find(q => q.id === id); if (c) { P.pause(); explain(c, m[c.at] != null ? () => jump(c.at) : null); } };
+    rest.querySelectorAll('[data-jump]').forEach(b => b.onclick = e => { e.stopPropagation(); jump(b.dataset.jump); });
+    rest.querySelectorAll('[data-help]').forEach(b => b.onclick = () => help(b.dataset.help));
+    panel.onclick = e => { const r = panel.getBoundingClientRect(), x = (e.clientX - r.left) / r.width, y = ((e.clientY - r.top) / r.height - 0.2) / 0.4; if (y >= 0) help(shown?.checks[Math.floor(y) * 4 + Math.min(3, Math.floor(x * 4))]?.id); };       // the cards under the video, four in a row
     rest.querySelectorAll('[data-angle]').forEach(b => b.onclick = () => { rec.angle = b.dataset.angle; save(); draw(); });
   };
   const pos = e => { const r = P.cv.getBoundingClientRect(); return [(e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height]; };
@@ -512,16 +520,34 @@ async function trackSwing(rec, P) {
     const found = strike ? findPhases(tidy({ top: first.top, impact: strike.t }), aspect, { ...first, impact: strike.t, hit: strike.t }) || first : first;
     const marks = Object.fromEntries(PHASES.filter(([k]) => found[k] != null).map(([k]) => [k, found[k]]));
     const d = marks.impact - marks.top, body = steady(all.filter(f => f.t >= rough.start - down * 1.5 && f.t <= Math.max(rough.end + down, (marks.finish ?? marks.impact) + 2.5)), aspect, marks);
-    const shots = body.filter(f => pics.has(f.t) && f.t >= (marks.address ?? found.start ?? marks.top) - d * 0.3 && f.t <= marks.impact + d * 0.35).map(f => ({ t: f.t, p: f.p, hand: handAt(f.p), grey: pics.get(f.t).grey }));
+    const shots = body.filter(f => pics.has(f.t) && f.t >= (marks.address ?? found.start ?? marks.top) - d * 0.8 && f.t <= marks.impact + d * 0.35).map(f => ({ t: f.t, p: f.p, hand: handAt(f.p), grey: pics.get(f.t).grey }));
     w.show('Following the club head…', 0.88);
     const club = pic ? await followClub(shots, pic.W, pic.H, { ...marks, behind, ball: strike }, async k => { w.show('', 0.88 + k * 0.1); await wait(0); }) : [];
     if (w.stop) return false;
+    if (club.address != null && club.address < marks.address) marks.address = club.address;       // the club moves before the arms
     rec.pose = { aspect, frames: body.map(f => ({ t: f.t, p: Object.fromEntries(Object.entries(f.p).map(([k, q]) => [k, q.map(n => Math.round(n * 1e4) / 1e4)])) })), club, app: APP }; rec.clubFix = []; rec.stills = {};
     rec.marks = marks;
     for (const [k] of PHASES) if (rec.marks[k] != null) { await seekTo(v, rec.marks[k]); rec.stills[k] = still(rec, P, rec.marks[k]); }
     return true;
   } catch (e) { console.error(e); toast('The swing could not be analysed on this phone.'); return false; }
   finally { w.el.remove(); if (!clock.end) stayAwake(false); }
+}
+/** Explains one check: a 3D figure with the mistake next to the right position, what it means, and how to fix it. see is called to show the moment in the golfer's own video. */
+function explain(c, see) {
+  const help = HELP[c.id]; if (!help) return;
+  const off = !!c.advice, goal = (c.goal[0] + c.goal[1]) / 2, way = c.advice ? (c.advice === c.low ? 'low' : 'high') : help.low && (!help.high || c.value != null && c.value < goal) ? 'low' : 'high', bad = help[way], back = document.activeElement;
+  const el = document.createElement('div'); el.className = 'sheet help'; el.setAttribute('role', 'dialog'); el.setAttribute('aria-modal', 'true'); el.setAttribute('aria-label', c.name);
+  el.innerHTML = `<div class="top"><h2>${esc(c.name)}</h2><button id="x">Close</button></div>
+  <p class="score ${c.level || ''}"><strong>${valueText(c)}</strong> ${c.level ? `<span class="lv ${c.level}">${LEVEL[c.level].mark} ${LEVEL[c.level].word}</span>` : ''} <span>Good: ${checkText(c)}</span></p>
+  <div class="cap"><span class="lv work">✕ ${esc(bad.you)}</span><span class="lv good">✓ ${esc(help.good)}</span></div>
+  <div class="figs" role="img" aria-label="Left: ${esc(bad.you)}. Right: ${esc(help.good)}."></div>
+  <p class="tip">Left is ${off ? 'your' : 'the common'} mistake, right is the goal. ${off ? '' : c.level === 'good' ? 'Your swing is fine here. ' : 'This was not measured in your video. '}${c.id === 'tempo' ? 'Blue is the backswing, orange is the downswing.' : 'The mistake is drawn larger than it is.'} Drag to turn the figures.</p>
+  <h3>What it means</h3><p>${esc(help.what)}</p>
+  ${off ? `<h3>What happens in your swing</h3><p>${esc(c.advice.why)}</p><h3>How to fix it: ${esc(c.advice.fix.replace(/^./, q => q.toLowerCase()))}</h3><ol class="drills">${c.advice.drills.map(d => `<li>${esc(d)}</li>`).join('')}</ol>` : c.level === 'good' ? '<h3>Your swing</h3><p>This is in the good range. Nothing to fix here.</p>' : ''}
+  ${see ? '<button class="go big" id="see">See it in my video</button>' : ''}`;
+  document.body.append(el); const box = el.querySelector('.figs'), stop = showFigure(box, c.id, way, { value: off ? c.value : null, still: matchMedia('(prefers-reduced-motion: reduce)').matches }); if (!stop) { box.remove(); el.querySelector('.tip').remove(); }
+  const close = () => { stop?.(); el.remove(); removeEventListener('hashchange', close); removeEventListener('keydown', key); back?.focus?.({ preventScroll: true }); }, key = e => { if (e.key === 'Escape') close(); };
+  addEventListener('hashchange', close); addEventListener('keydown', key); el.querySelector('#x').onclick = close; if (see) el.querySelector('#see').onclick = () => { close(); see(); }; el.querySelector('#x').focus({ preventScroll: true });
 }
 /** A small picture of the golfer with the body lines, for the report. */
 function still(rec, P, t) {
@@ -701,7 +727,7 @@ async function recordVideo(P, { name, width, height, from, end, frame: paint }) 
     const done = new Promise(r => mr.onstop = r);
     mr.start(500); v.playbackRate = 1; await v.play();
     let over = 0, last = performance.now();
-    await new Promise(ok => { const f = now => { if (v.ended) over += (now - last) / 1000; last = now; const t = v.currentTime + over; frame(t); if (stop || t >= end && (v.ended || t > end + 1)) ok(); else requestAnimationFrame(f); }; requestAnimationFrame(f); });
+    await new Promise(ok => { const f = now => { if (v.ended) over += (now - last) / 1000; last = now; const t = shownTime(v, P.fps) + over; frame(t); if (stop || t >= end && (v.ended || t > end + 1)) ok(); else requestAnimationFrame(f); }; requestAnimationFrame(f); });
     v.pause(); mr.stop(); await done;
     const base = type.split(';')[0];
     if (!stop && chunks.length) file = new File(chunks, `${name}.${base.endsWith('mp4') ? 'mp4' : 'webm'}`, { type: base });

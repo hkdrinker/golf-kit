@@ -151,9 +151,23 @@ export function findStrike(shots, W, H, m) {
   return { t: times[k], x: (ball.x + moved[k][0]) / W, y: (ball.y + moved[k][1]) / H };
 }
 
+/** The middle of the club head, from the end of the shaft: the thick changed area next to it, no closer to the hands. Stays at the end when there is none. */
+function headAt(grey, { lo, hi }, W, H, e, T, body, hand) {
+  const r = Math.round(0.2 * T), w = Math.max(2, Math.round(0.022 * T)), x0 = Math.round(e.x), y0 = Math.round(e.y), on = (x, y) => { if (x < 0 || y < 0 || x >= W || y >= H) return false; const i = y * W + x, g = grey[i]; return g > hi[i] + 7 || g < lo[i] - 7; };
+  const thick = (x, y) => on(x, y) && on(x - w, y) && on(x + w, y) && on(x, y - w) && on(x, y + w), n = 2 * r + 1, mark = new Uint8Array(n * n); let best = null;
+  for (let y = -r; y <= r; y++) for (let x = -r; x <= r; x++) if (x * x + y * y <= r * r && thick(x0 + x, y0 + y) && !body.some(b => inside(x0 + x, y0 + y, b))) mark[(y + r) * n + x + r] = 1;
+  for (let s = 0; s < n * n; s++) {
+    if (mark[s] !== 1) continue;
+    const todo = [s]; let c = 0, sx = 0, sy = 0, near = Infinity; mark[s] = 2;
+    while (todo.length) { const i = todo.pop(), x = i % n, y = (i - x) / n; c++; sx += x - r; sy += y - r; near = Math.min(near, Math.hypot(x - r, y - r)); for (const [q, ok] of [[i - 1, x > 0], [i + 1, x < n - 1], [i - n, y > 0], [i + n, y < n - 1]]) if (ok && mark[q] === 1) { mark[q] = 2; todo.push(q); } }
+    if (c >= Math.max(5, 0.0006 * T * T) && near < 0.09 * T && Math.hypot(x0 + sx / c - hand[0], y0 + sy / c - hand[1]) > Math.hypot(e.x - hand[0], e.y - hand[1]) - 0.1 * T && (!best || c > best.c)) best = { c, x: x0 + sx / c, y: y0 + sy / c };
+  }
+  return best && best.c < 0.05 * T * T ? { ...e, x: best.x, y: best.y } : e;
+}
+
 /**
  * The club head in each frame, as {t, x, y} from 0 to 1, or without x and y where it was not seen. est: true means worked out, not seen.
- * shots: [{t, p, hand, grey}] with p and hand from 0 to 1. m has the times of address, top and impact, behind: true when filmed from behind the ball, and ball: where findStrike saw it. pause is called between frames so the screen can update.
+ * shots: [{t, p, hand, grey}] with p and hand from 0 to 1. m has the times of address, top and impact, behind: true when filmed from behind the ball, and ball: where findStrike saw it. The list also has address: the last moment the club was still, when that is seen. pause is called between frames so the screen can update.
  */
 export async function followClub(shots, W, H, m, pause = () => {}) {
   if (shots.length < 8) return [];
@@ -162,9 +176,10 @@ export async function followClub(shots, W, H, m, pause = () => {}) {
   const hands = shots.map((s, i) => [s.hand[0] * W - moved[i][0], s.hand[1] * H - moved[i][1]]), feet = shots.map(({ p }, i) => Math.max(p.anL[1], p.anR[1]) * H - moved[i][1]);
   const look = (i, longest) => ({ t: shots[i].t, hand: hands[i], ends: clubEnds(pics[i], back, W, H, hands[i], T, blobs(shots[i].p, W, H, T).map(([a, b, c, d, r]) => [a - moved[i][0], b - moved[i][1], c - moved[i][0], d - moved[i][1], r]), longest) });
   // At address the club head rests on the ground. Find the spot that most of those frames agree on.
-  let start = null;
+  let start = null, early = [];
   if (m.address != null) {
-    const early = shots.map((s, i) => i).filter(i => shots[i].t <= m.address + down * 0.05).map(i => look(i).ends.filter(e => e.y > feet[i] - 0.35 * T)), all = early.flat();
+    early = shots.map((s, i) => i).filter(i => shots[i].t <= m.address + down * 0.05).map(i => look(i).ends.filter(e => e.y > feet[i] - 0.35 * T));
+    const all = early.flat();
     for (const e of all) { const votes = early.map(l => Math.max(0, ...l.filter(q => Math.hypot(q.x - e.x, q.y - e.y) < 0.12 * T).map(q => q.score))), sum = votes.reduce((a, b) => a + b, 0); if (votes.filter(Boolean).length >= early.length * 0.4 && (!start || sum > start.sum)) start = { x: e.x, y: e.y, sum }; }
   }
   const i0 = shots.findIndex(s => s.t >= m.address), seen = start, ball = m.ball ? { x: m.ball.x * W, y: m.ball.y * H } : null;
@@ -198,5 +213,20 @@ export async function followClub(shots, W, H, m, pause = () => {}) {
     // While the hands are where they were at address, at the start and just before impact, the club points down and is about as long as at address. Halfway down the hands pass there too, with the club still up.
     if (m.address != null && (f.t < m.top || f.t > m.impact - down * 0.2) && f.t <= m.impact && Math.hypot(f.hand[0] - from[0], f.hand[1] - from[1]) < 0.3 * T) f.ends = f.ends.filter(e => e.y > f.hand[1] && (seen || Math.hypot(e.x - f.hand[0], e.y - f.hand[1]) > 0.75 * full));
   });
-  return linkEnds(linked, T, down).map((e, i) => e ? { t: shots[i].t, x: (e.x + moved[i][0]) / W, y: (e.y + moved[i][1]) / H, ...(e.est && { est: true }) } : { t: shots[i].t });
+  const path = linkEnds(linked, T, down), bodies = i => blobs(shots[i].p, W, H, T).map(([a, b, c, d, r]) => [a - moved[i][0], b - moved[i][1], c - moved[i][0], d - moved[i][1], r]), mid = v => { v.sort((a, b) => a - b); return v[v.length >> 1]; };
+  // From the end of the shaft to the middle of the club head.
+  const heads = path.map((e, i) => e && !e.est && !(ball && e.x === ball.x && e.y === ball.y) ? headAt(pics[i], back, W, H, e, T, bodies(i), hands[i]) : e);
+  let address = null;
+  if (seen) {
+    // The club can start to move before the arms do. Follow it from the still position, so that the line starts with the club.
+    const ends = shots.map((s, i) => s.t <= m.address ? early[i].filter(e => Math.hypot(e.x - seen.x, e.y - seen.y) < 0.8 * T) : null), still = i => ends[i].some(e => Math.hypot(e.x - seen.x, e.y - seen.y) < 0.05 * T);
+    let k = -1; ends.forEach((l, i) => { if (l && still(i)) k = i; });
+    if (k >= 0) {
+      const all = ends.map((l, i) => l && i <= k && still(i) ? headAt(pics[i], back, W, H, l.find(e => Math.hypot(e.x - seen.x, e.y - seen.y) < 0.05 * T), T, bodies(i), hands[i]) : null).filter(Boolean), rest = { x: mid(all.map(e => e.x)), y: mid(all.map(e => e.y)) };
+      address = shots[k].t; let last = seen;
+      ends.forEach((l, i) => { if (!l) return; if (i <= k) { heads[i] = rest; return; } const e = l.filter(q => Math.hypot(q.x - last.x, q.y - last.y) < 0.35 * T).sort((a, b) => b.score - a.score)[0]; heads[i] = e ? headAt(pics[i], back, W, H, e, T, bodies(i), hands[i]) : null; if (e) last = e; });
+    }
+  }
+  const out = heads.map((e, i) => e ? { t: shots[i].t, x: (e.x + moved[i][0]) / W, y: (e.y + moved[i][1]) / H, ...(e.est && { est: true }) } : { t: shots[i].t });
+  out.address = address; return out;
 }

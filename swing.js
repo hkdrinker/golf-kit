@@ -3,7 +3,7 @@ import { kind } from './coach.js';
 
 export const PHASES = [['address', 'Address'], ['top', 'Top'], ['impact', 'Impact'], ['finish', 'Finish']];
 /** The version of the app, the same number as VERSION in sw.js, and the last version that changed how a swing is analysed. Results from before that are out of date. */
-export const APP = 10, ANALYSIS = 10;
+export const APP = 11, ANALYSIS = 11;
 export const ANGLES = {
   'Down the line': { name: 'Behind the ball', how: 'Phone behind the ball, looking at the target. Measures posture, hips, back knee and head movement.' },
   'Face-on': { name: 'Facing the ball', how: 'Phone in front of you, looking at your chest. Measures side-to-side movement of hips and head, body tilt and left arm.' },
@@ -299,7 +299,8 @@ function clubTrack(rec) {
 /** Share of the swing in which the club head was really seen. */
 export const clubSeen = rec => { const c = (rec.pose?.club || []).filter(q => q.t >= (rec.marks.address ?? rec.marks.top) && q.t <= rec.marks.impact); return c.length ? c.filter(q => q.x != null && !q.est).length / c.length : 0; };
 function drawClub(g, rec, t, P, lw) {
-  const all = clubTrack(rec), pts = all.filter((c, i) => !i || c.t <= t + 1e-3); if (all.length < 2) return;
+  const all = clubTrack(rec), pts = all.filter((c, i) => !i || c.t <= t + 1e-3), next = all[pts.length], last = pts.at(-1); if (all.length < 2) return;
+  if (next && t > last.t) { const u = (t - last.t) / (next.t - last.t); pts.push({ t, x: last.x + (next.x - last.x) * u, y: last.y + (next.y - last.y) * u, est: next.est }); }       // keep up with the club between two measured points
   const m = rec.marks;
   for (const [from, to, colour] of [[-Infinity, m.top, '#4db8ff'], [m.top, Infinity, '#ff7a1f']]) {
     const span = pts.filter(c => c.t >= from && c.t <= to), parts = [];
