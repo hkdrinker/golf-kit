@@ -73,7 +73,7 @@ export function fitView(T, slow) {
 
 /** Everything known about where the ball was, relative to the tee and in time order. Tracked points that disagree with the nearest tap are left out. */
 export function pointsOf(T) {
-  const a = T.asp, found = T.found || [], taps = (T.marks || []).map(m => ({ t: (m.n - T.impact) / (T.fps || 30), x: m.x - T.tee.x, y: (m.y - T.tee.y) * a, w: 1.6, tap: true })).filter(p => p.t > 0).sort((p, q) => p.t - q.t);
+  const a = T.asp, found = T.found || [], taps = (T.marks || []).map(m => ({ t: (m.n - T.impact) / (T.fps || 30), x: m.x - T.tee.x, y: (m.y - T.tee.y) * a, w: m.rough ? 0.5 : 1.6, rough: m.rough, tap: true })).filter(p => p.t > 0).sort((p, q) => p.t - q.t);
   if (!taps.length) return found;
   const bad = taps.map(p => { const i = found.findIndex(q => q.t >= p.t), q = found[i], o = found[i - 1]; if (i < 1) return i === 0 && Math.hypot(q.x - p.x, q.y - p.y) > 0.25 || i < 0 && found.length > 0 && p.t - found.at(-1).t < 0.1 && Math.hypot(found.at(-1).x - p.x, found.at(-1).y - p.y) > 0.05; const u = (p.t - o.t) / (q.t - o.t || 1); return Math.hypot(o.x + (q.x - o.x) * u - p.x, o.y + (q.y - o.y) * u - p.y) > 0.012; });
   // One tap that disagrees replaces the points around it. Two or more mean that the tracking went wrong there.
@@ -104,7 +104,7 @@ export function buildCurve(T) {
   const along = s => { const u = N * (Math.max(0, Math.min(f.T, s)) / f.T) ** (1 / 1.5), i = Math.min(N - 1, Math.floor(u)); return (len[i] + (len[i + 1] - len[i]) * (u - i)) / len[N]; };
   // What is left between the worked-out flight and the points is spread out as one smooth bend, so no single point can put a kink in the line.
   const off = [{ l: 0, x: 0, y: 0, e: 0.0005 }], add = (s, p, e, most) => { const g = f.at(s), x = p.x - g.x, y = p.y - g.y, k = Math.min(1, most / (Math.hypot(x, y) || 1)); off.push({ l: along(s), x: x * k, y: y * k, e }); };
-  for (const p of pts) { const s = p.t / slow + f.late, g = f.at(s); if (s > 0 && (p.tap || Math.hypot(p.x - g.x, p.y - g.y) < 0.03)) add(s, p, p.tap ? 0.0025 : 0.004, 0.05); }
+  for (const p of pts) { const s = p.t / slow + f.late, g = f.at(s); if (s > 0 && (p.tap || Math.hypot(p.x - g.x, p.y - g.y) < 0.03)) add(s, p, p.rough ? 0.012 : p.tap ? 0.0025 : 0.004, 0.05); }
   if (T.top) add(top.s, T.top, 0.003, 0.04);
   if (T.land) add(f.T, T.land, 0.003, 0.04);
   const wide = l => Math.exp(-((l / 0.22) ** 2) / 2), K = off.map((p, i) => off.map((q, j) => 0.0025 * wide(p.l - q.l) + (i === j ? p.e ** 2 : 0))), kx = off.length > 1 ? solve(K, off.map(p => p.x)) : [0], ky = off.length > 1 ? solve(K, off.map(p => p.y)) : [0];
@@ -184,6 +184,26 @@ export function followBall(patches, w, h, x0, y0, tee, W, fps, last, guess) {
   }
   out.lost = lost >= 8;
   return out;
+}
+
+/**
+ * The ball near a place that was tapped: the clearest small thing within R pixels that is in this picture and not in the ones before and after it. Grey pictures of one part of the video, w wide.
+ * Returns { x, y }, or null when nothing stands out clearly: then the tap itself is the better answer.
+ */
+export function ballNear(prev, cur, next, w, h, x, y, R) {
+  const far = Math.ceil(R * 1.6), x0 = Math.max(1, Math.round(x) - far), x1 = Math.min(w - 2, Math.round(x) + far), y0 = Math.max(1, Math.round(y) - far), y1 = Math.min(h - 2, Math.round(y) + far), W = x1 - x0 + 1, H = y1 - y0 + 1; if (W < 5 || H < 5) return null;
+  const d = new Float32Array(W * H), D = i => { const a = cur[i] - prev[i], b = cur[i] - next[i]; return a > 0 && b > 0 ? Math.min(a, b) : a < 0 && b < 0 ? Math.min(-a, -b) : 0; };
+  for (let j = 0; j < H; j++) for (let i = 0; i < W; i++) { const k = (y0 + j) * w + x0 + i; d[j * W + i] = (D(k) * 2 + D(k - 1) + D(k + 1) + D(k - w) + D(k + w)) / 6; }
+  const noise = [...d].sort((a, b) => a - b)[Math.floor(d.length * 0.8)], level = Math.max(5, noise * 3), seen = new Uint8Array(d.length), found = [];
+  for (let s = 0; s < d.length; s++) {
+    if (seen[s] || d[s] < level) continue;
+    const stack = [s]; seen[s] = 1; let n = 0, sx = 0, sy = 0, sw = 0, top = 0, a0 = W, a1 = 0, b0 = H, b1 = 0;
+    while (stack.length) { const q = stack.pop(), i = q % W, j = (q / W) | 0; n++; sx += i * d[q]; sy += j * d[q]; sw += d[q]; top = Math.max(top, d[q]); a0 = Math.min(a0, i); a1 = Math.max(a1, i); b0 = Math.min(b0, j); b1 = Math.max(b1, j); for (const [u, v] of [[i - 1, j], [i + 1, j], [i, j - 1], [i, j + 1]]) { const t = v * W + u; if (u >= 0 && u < W && v >= 0 && v < H && !seen[t] && d[t] >= level) { seen[t] = 1; stack.push(t); } } }
+    const long = Math.max(a1 - a0, b1 - b0) + 1, thin = Math.min(a1 - a0, b1 - b0) + 1; if (n < 2 || long > R * 1.5 || thin < long * 0.22 || a0 === 0 || b0 === 0 || a1 === W - 1 || b1 === H - 1) continue;          // a ball is small and round, a club is long
+    const px = x0 + sx / sw, py = y0 + sy / sw, off = Math.hypot(px - x, py - y); if (off <= R) found.push({ x: px, y: py, s: top * (1 - 0.5 * off / R) });
+  }
+  found.sort((a, b) => b.s - a.s);
+  return found.length && (found.length === 1 || found[0].s > found[1].s * 1.35) ? { x: found[0].x, y: found[0].y } : null;
 }
 
 /** Places where a small light round thing lies still and is then gone for good: the ball. pics: grey pictures over the whole clip, in order. Returns [{ x, y, r, from, to }], best first; it left between pictures from and to. */

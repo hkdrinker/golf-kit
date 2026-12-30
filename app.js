@@ -7,6 +7,7 @@ import { findStrike, followClub } from './club.js';
 import { HELP, showFigure } from './figure.js';
 import { POSE_CACHE, poseReady, getPose, tracker } from './pose.js';
 import { traceShot, guessSlow, buildCurve, drawTrace, drawBanner } from './tracer.js';
+import { guide } from './guide.js';
 
 /* ---------- helpers ---------- */
 const $ = s => document.querySelector(s);
@@ -583,14 +584,13 @@ async function traceScreen(id, alive) {
   if (rec.trace?.v !== 2) rec.trace = { v: 2, tee: null, impact: null, found: [], cam: null, slow: 0, pace: 1, dir: null, top: null, land: null, colour: COLOURS[0][0], banner: false, carry: '', ...(rec.trace?.tee ? { old: rec.trace } : {}) };
   const T = rec.trace, H = [['top', 'Top'], ['land', 'Landing']];
   T.marks ??= []; T.dir = null;          // T.dir: the Direction point of version 12, no longer used
-  let mode = '', drag = null, curve = null, asp = 1, P = null, busy = false, zoom = 3, hop = 2, taps = [];
+  let mode = '', drag = null, curve = null, asp = 1, P = null, busy = false;
   const zero = () => (T.impact + 0.5) / (rec.fps || 30);          // video time of the last frame with the ball on the ground
-  const rebuild = () => { curve = T.tee && T.cam ? buildCurve({ ...T, asp, club: rec.club, fps: rec.fps, clip: Math.max(0.1, P.v.duration - zero()) }) : null; P.paint(); look(); };
+  const rebuild = () => { curve = T.tee && T.cam ? buildCurve({ ...T, asp, club: rec.club, fps: rec.fps, clip: Math.max(0.1, P.v.duration - zero()) }) : null; P.paint(); };
   const shown = (p, tee, W, H) => ({ x: Math.max(W * 0.04, Math.min(W * 0.96, tee.x + p.x * W)), y: Math.max(W * 0.05, Math.min(H - W * 0.04, tee.y + p.y * W)) });
   const paint = (g, W, HH, t) => {
     if (!T.tee) return;
     const tee = { x: T.tee.x * W, y: T.tee.y * HH }, fixing = mode === 'fix';
-    if (mode === 'tap') return paintTaps(g, W, HH, tee);
     if (curve && mode !== 'ball') drawTrace(g, curve, fixing ? curve.T : t - zero(), tee, W, T.colour);
     if (T.banner && !fixing && mode !== 'ball') drawBanner(g, W, rec.club, T.carry, T.colour);
     if (mode === 'ball') { g.strokeStyle = '#fff'; g.lineWidth = 3; g.beginPath(); g.arc(tee.x, tee.y, W * 0.022, 0, 7); g.stroke(); }
@@ -601,54 +601,31 @@ async function traceScreen(id, alive) {
       const tx = x + (right ? -1 : 1) * W * 0.045; g.strokeText(n, tx, y + W * 0.014); g.fillText(n, tx, y + W * 0.014); g.textAlign = 'left';
     }
   };
-  /** While tapping: a thin line, so the ball stays visible, a ring for every tap and a cross where the ball is expected in this frame. */
-  const paintTaps = (g, W, HH, tee) => {
-    const z = W * 0.004 / Math.sqrt(zoom), n = P.frame(), now = T.marks.find(m => m.n === n); g.lineWidth = z;
-    if (curve) { g.strokeStyle = T.colour; g.globalAlpha = 0.55; g.beginPath(); for (let i = 0; i <= 100; i++) { const p = curve.pos(curve.flight * (i / 100) ** 1.8); g[i ? 'lineTo' : 'moveTo'](tee.x + p.x * W, tee.y + p.y * W); } g.stroke(); g.globalAlpha = 1; }
-    for (const m of T.marks) if (m !== now) { g.strokeStyle = '#fff'; g.beginPath(); g.arc(m.x * W, m.y * HH, W * 0.012 / Math.sqrt(zoom), 0, 7); g.stroke(); }
-    const q = now ? { x: now.x * W, y: now.y * HH } : expected(W, HH); if (!q) return;
-    const r = W * 0.03 / Math.sqrt(zoom); g.strokeStyle = now ? '#ffe14a' : '#ffffffb0'; g.lineWidth = z * 1.4; g.beginPath(); g.arc(q.x, q.y, r, 0, 7); g.stroke();
-  };
-  const expected = (W, HH) => { if (!curve) return null; const t = (P.frame() - T.impact) / P.fps, p = t > 0 ? curve.pos(Math.min(curve.flight, curve.real(t))) : { x: 0, y: 0 }; return { x: T.tee.x * W + p.x * W, y: T.tee.y * HH + p.y * W }; };
-  /** Zooms the picture in on the place where the ball should be. */
-  const look = () => {
-    const on = mode === 'tap' && zoom > 1, w = P.v.clientWidth, h = P.v.clientHeight, q = on && expected(w, h); let css = '';
-    // Keep the ball in the middle, without showing anything beyond the edge of the picture.
-    const k = (v, size, room) => { const gap = (room - size) / 2; return size * zoom < room ? size / 2 * (1 - zoom) : Math.max(room - gap - size * zoom, Math.min(-gap, size / 2 - v * zoom)); };
-    if (q && w) css = `translate(${k(q.x, w, P.stage.clientWidth)}px, ${k(q.y, h, P.stage.clientHeight)}px) scale(${zoom})`;
-    for (const e of [P.v, P.cv]) { e.style.transformOrigin = '0 0'; e.style.transform = css; }
-  };
   P = await player(rec, { onPaint: paint, speeds: [1, 0.5, 0.25], alive });
   if (!P || !alive()) return;
   asp = P.v.videoHeight / P.v.videoWidth;
   const loupe = document.createElement('canvas'); loupe.className = 'loupe'; loupe.width = loupe.height = 232; loupe.hidden = true; P.stage.append(loupe);
   const rest = document.createElement('div'); main.append(rest);
   const save = () => put('videos', rec);
-  const watch = async () => { P.from = Math.max(0, zero() - 1.2); await P.seek(P.from); if (alive()) P.play(); };
+  let run = 0;          // so that a tap on another button stops a video that is about to start
+  const watch = async () => { const me = ++run; P.from = Math.max(0, zero() - 1.2); await P.seek(P.from); if (alive() && me === run) P.play(); };
   const handled = () => T.top || T.land || T.pace !== 1;
-  const tabs = () => `<div class="seg" role="group" aria-label="How to fix the line" style="margin-top:14px"><button data-m="tap" aria-pressed="${mode === 'tap'}">Tap the ball</button><button data-m="fix" aria-pressed="${mode === 'fix'}">Top, landing, speed</button></div>`;
 
   const draw = () => {
     P.stage.classList.toggle('view', !mode);
-    P.box.style.pointerEvents = busy ? 'none' : ''; P.box.classList.toggle('read', mode === 'tap'); P.fit();
+    P.box.style.pointerEvents = busy ? 'none' : '';
     if (busy) { rest.innerHTML = '<h2>Finding your ball</h2><p class="mute">The app looks for the ball, the strike and the flight. Keep the app open.</p><div class="bar"><i></i></div>'; return; }
     if (mode === 'ball') {
       rest.innerHTML = `<h2>Touch the ball</h2><p>Move to a moment before the strike, then touch the ball on the ground. Slide your finger to line up the circle.</p><div class="row"><button class="go" id="search"${T.tee ? '' : ' disabled'}>Find the flight</button>${curve ? '<button id="stop">Cancel</button>' : ''}</div>${videoFooter(rec)}`;
-    } else if (mode === 'tap') {
-      const here = T.marks.some(m => m.n === P.frame());
-      rest.innerHTML = `${tabs()}<p style="margin-top:10px">Tap the ball where you see it. You can skip frames: the app draws a smooth line between your taps.</p>
-      <div class="g2"><label>Zoom<select id="zoom">${[1, 3, 6].map(z => `<option value="${z}"${z === zoom ? ' selected' : ''}>${z === 1 ? 'Whole picture' : z + '×'}</option>`).join('')}</select></label><label>After a tap, move on<select id="hop">${[0, 1, 2, 5, 10].map(n => `<option value="${n}"${n === hop ? ' selected' : ''}>${n === 0 ? 'Stay here' : n === 1 ? '1 frame' : n + ' frames'}</option>`).join('')}</select></label></div>
-      <p class="mute" id="count" style="margin-top:10px">${T.marks.length ? `${T.marks.length} tap${T.marks.length === 1 ? '' : 's'} so far.` : 'No taps yet. Four or five taps are usually enough.'}</p>
-      <div class="row"><button class="go" id="done">Done</button><button id="last"${taps.length ? '' : ' disabled'}>Undo tap</button><button id="none"${T.marks.length ? '' : ' disabled'}>Remove all taps</button></div>`;
     } else if (mode === 'fix') {
-      rest.innerHTML = `${tabs()}<p class="mute" style="margin-top:10px">For the part where the ball is out of sight. Drag Top or Landing on the video. The line stays a real ball flight, so it may not go exactly where you drag.</p>
+      rest.innerHTML = `<h2>Adjust the end</h2><p class="mute">For the part where the ball is out of sight. Drag Top or Landing on the video. The line stays a real ball flight, so it may not go exactly where you drag.</p>
       <label>Line speed<input type="range" id="pace" min="-1" max="1" step="0.05" value="${Math.log2(T.pace)}"></label><div class="row mute" style="justify-content:space-between"><span>Slower</span><span id="air">${curve.air.toFixed(1)} s in the air</span><span>Faster</span></div>
       <label style="margin-top:14px">How the video plays<select id="slow">${PLAYS.map(([v, n]) => `<option value="${v}"${v === T.slow ? ' selected' : ''}>${n}</option>`).join('')}</select></label>
-      <div class="row" style="margin-top:16px"><button class="go" id="done">Done</button><button id="undo"${handled() ? '' : ' disabled'}>Undo my changes</button></div>
+      <div class="row" style="margin-top:16px"><button class="go" id="done">Done</button><button id="undo"${handled() ? '' : ' disabled'}>Undo my changes</button>${T.marks.length ? '<button id="none">Remove my ball marks</button>' : ''}</div>
       <h2>Line starts at the wrong place or time?</h2><div class="row"><button id="ball">Touch the ball myself</button><button id="now">Ball leaves at this frame</button></div><p class="mute" style="margin-top:8px">For the second button, first move the video to the last frame with the ball on the ground.</p>`;
     } else {
-      rest.innerHTML = `<div class="row" style="margin-top:14px"><button class="go" id="watch">Watch</button><button class="go" id="export">Make video</button><button id="fix">Fix the line</button></div>
-      <p class="mute" style="margin-top:10px">${T.found.length || T.marks.length ? `The line follows your ball for the first ${(curve.seen).toFixed(1)} s${T.marks.length ? ', with your taps' : ''}. The rest is an estimate from the club.` : '<b>The ball could not be followed in the air.</b> This is a typical flight for the club. Tap Fix the line, then tap the ball in a few frames.'}</p>
+      rest.innerHTML = `<div class="row" style="margin-top:14px"><button class="go" id="watch">Watch</button><button class="go" id="export">Make video</button><button id="fix">Fix the line</button><button id="adjust">Adjust the end</button></div>
+      <p class="mute" style="margin-top:10px">${T.found.length || T.marks.length ? `The line follows your ball for the first ${(curve.seen).toFixed(1)} s${T.marks.length ? ', with your marks' : ''}. The rest is an estimate from the club.` : '<b>The ball could not be followed in the air.</b> This is a typical flight for the club. Tap Fix the line and show the app where the ball is.'}</p>
       <h2>Look</h2><div class="row" role="group" aria-label="Line colour">${COLOURS.map(([c, n]) => `<button class="sw" data-c="${c}" style="background:${c}" aria-label="${n}" aria-pressed="${T.colour === c}"></button>`).join('')}</div>
       <div class="row" style="margin-top:14px"><button id="banner" aria-pressed="${T.banner}">${T.banner ? 'Hide' : 'Show'} club and carry</button>${T.banner ? `<label class="grow">Carry, if you know it<input id="carry" maxlength="14" placeholder="for example 120 m" value="${esc(T.carry)}"></label>` : ''}</div>${videoFooter(rec)}`;
     }
@@ -656,12 +633,9 @@ async function traceScreen(id, alive) {
     if (mode === '' || mode === 'ball') { wireFooter(rec, P, 'tracer'); $('#v-club').addEventListener('change', () => { rebuild(); draw(); }); }
     const go = m => { mode = m; draw(); P.paint(); };
     on('#watch', watch); on('#export', () => exportVideo(rec, P, curve, zero()));
-    on('#fix', () => openTap());
-    rest.querySelectorAll('[data-m]').forEach(b => b.onclick = () => { if (b.dataset.m === mode) return; if (b.dataset.m === 'tap') openTap(); else { P.pause(); go('fix'); P.seek(Math.min(P.v.duration - 0.05, zero() + 1)); } });
-    on('#last', () => { const m = taps.pop(); if (!m) return; T.marks = T.marks.filter(q => q.n !== m.n).concat(m.old ? [m.old] : []); marked(); P.toFrame(m.n); });
-    on('#none', e => { if (!confirmTap(e.target, 'Tap again to remove')) return; T.marks = []; taps = []; marked(); });
-    const zs = rest.querySelector('#zoom'); if (zs) zs.onchange = () => { zoom = +zs.value; look(); P.paint(); };
-    const hs = rest.querySelector('#hop'); if (hs) hs.onchange = () => { hop = +hs.value; };
+    on('#fix', openGuide);
+    on('#adjust', () => { run++; P.pause(); go('fix'); P.seek(Math.min(P.v.duration - 0.05, zero() + 1)); });
+    on('#none', e => { if (!confirmTap(e.target, 'Tap again to remove')) return; T.marks = []; marked(); draw(); });
     on('#done', () => { save(); go(''); watch(); });
     on('#undo', () => { T.top = T.land = null; T.pace = 1; save(); rebuild(); draw(); });
     on('#ball', () => { go('ball'); P.seek(Math.max(0, zero() - 1)); }); on('#stop', () => { T.tee = keep; rebuild(); go(''); });
@@ -675,11 +649,20 @@ async function traceScreen(id, alive) {
     const sl = rest.querySelector('#slow'); if (sl) sl.onchange = () => { T.slow = +sl.value; T.setSlow = true; save(); rebuild(); draw(); };
   };
   let keep = null;
-  const openTap = () => { P.pause(); mode = 'tap'; taps = []; draw(); const after = T.marks.at(-1)?.n; P.toFrame(after ?? T.impact + 2); scrollTo({ top: 0 }); };
+  /** Close-ups of a few pictures, one at a time, where the golfer shows the app the ball. */
+  const openGuide = async () => {
+    run++; P.pause(); const f = P.fps, slow = T.slow || 1, last = Math.floor(P.v.duration * f) - 1, y = asp;
+    const sets = [[0.1, 0.2, 0.35, 0.55, 0.9], [0.07, 0.15, 0.27, 0.45, 0.7], [0.12, 0.23, 0.4, 0.62, 1.1]].map(s => [...new Set(s.map(t => T.impact + Math.max(1, Math.round(t * slow * f))))].filter(n => n < last)).filter(s => s.length);
+    if (!sets.length) return toast('The video ends too soon after the strike.');
+    const guess = n => { const p = curve.pos(Math.min(curve.flight, curve.real((n - T.impact) / f))), k = q => Math.max(0.02, Math.min(0.98, q)); return { x: k(T.tee.x + p.x), y: k(T.tee.y + p.y / y) }; };
+    // Compare with a picture in which the ball has clearly moved: the next one just after the strike, further away once the ball looks slow.
+    const gap = n => { const a = guess(n); let d = 1; for (; d < 8 * slow; d++) { const q = guess(n + d); if (Math.hypot(q.x - a.x, (q.y - a.y) * y) > 0.008) break; } return Math.max(1, Math.min(Math.round(d), n - T.impact, Math.round(0.2 * f * slow))); };
+    const ok = await guide(P.v, t => { P.pause(); return seekTo(P.v, t); }, { fps: f, frames: last + 1, sets, gap, guess, tee: () => T.tee, colour: () => T.colour, curve: () => curve, get: n => T.marks.find(m => m.n === n), tracked: n => T.found.some(p => Math.abs(p.t * f + T.impact - n) < 1.5 * slow),
+      set: (n, m) => { T.marks = T.marks.filter(q => q.n !== n).concat(m ? [{ n, ...m }] : []); marked(); } });
+    if (!alive()) return; draw(); if (ok) watch();
+  };
   /** After a change in the taps: work out the line again. */
-  const marked = () => { T.marks.sort((a, b) => a.n - b.n); if (T.marks.length > 3 && !T.setSlow) T.slow = guessSlow({ ...T, asp, fps: P.fps, club: rec.club }); save(); rebuild(); draw(); };
-  const fit = P.fit; P.fit = () => { for (const e of [P.v, P.cv]) e.style.transform = ''; fit(); look(); };          // measure without the zoom
-  const sync = P.sync; P.sync = () => { sync(); if (mode === 'tap') look(); };
+  const marked = () => { T.marks.sort((a, b) => a.n - b.n); if (T.marks.length > 3 && !T.setSlow) T.slow = guessSlow({ ...T, asp, fps: P.fps, club: rec.club }); save(); rebuild(); };
 
   async function search(opt = {}) {
     P.pause(); busy = true; draw();
@@ -712,22 +695,20 @@ async function traceScreen(id, alive) {
   const pos = e => { const r = P.cv.getBoundingClientRect(); return { x: Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)), y: Math.max(0, Math.min(1, (e.clientY - r.top) / r.height)) }; };
   const magnify = p => {
     loupe.hidden = false; loupe.style.left = p.x < 0.5 ? 'auto' : '10px'; loupe.style.right = p.x < 0.5 ? '10px' : 'auto';
-    const g = loupe.getContext('2d'), n = P.v.videoWidth * 0.11 / (mode === 'tap' ? Math.max(1, zoom / 1.5) : 1);
+    const g = loupe.getContext('2d'), n = P.v.videoWidth * 0.11;
     g.fillStyle = '#000'; g.fillRect(0, 0, 232, 232);
     g.drawImage(P.v, p.x * P.v.videoWidth - n / 2, p.y * P.v.videoHeight - n / 2, n, n, 0, 0, 232, 232);
     g.strokeStyle = '#ff5a1f'; g.lineWidth = 3; g.beginPath(); g.arc(116, 116, 22, 0, 7); g.stroke();
   };
-  let next = null, spot = null;
+  let next = null;
   const apply = p => {
     if (drag === 'ball') { T.tee = p; P.paint(); return magnify(p); }
-    if (drag === 'tap') { spot = p; return magnify(p); }
     const first = !next; next = p; if (first) requestAnimationFrame(() => { const q = next; next = null; T[lastDrag] = { x: q.x - T.tee.x, y: (q.y - T.tee.y) * asp }; rebuild(); });
   };
   let lastDrag = '';
   P.cv.onpointerdown = e => {
     const p = pos(e);
     if (mode === 'ball') drag = 'ball';
-    else if (mode === 'tap') { if (P.v.seeking) return; if (P.running) P.pause(); if (P.frame() <= T.impact) return toast('Move forward first, to a frame after the strike.'); drag = 'tap'; }
     else if (mode === 'fix' && curve) {
       const r = P.cv, tee = { x: T.tee.x * r.width, y: T.tee.y * r.height }, near = H.map(([k]) => { const q = shown(curve[k], tee, r.width, r.height); return [k, Math.hypot(q.x - p.x * r.width, q.y - p.y * r.height) / r.width]; }).sort((a, b) => a[1] - b[1])[0];
       if (near[1] > 0.12) return; drag = lastDrag = near[0];
@@ -735,8 +716,8 @@ async function traceScreen(id, alive) {
     P.pause(); P.cv.setPointerCapture(e.pointerId); apply(p);
   };
   P.cv.onpointermove = e => { if (drag) apply(pos(e)); };
-  P.cv.onpointerup = P.cv.onpointercancel = e => { if (!drag) return; const ball = drag === 'ball', tap = drag === 'tap'; drag = null; loupe.hidden = true;
-    if (tap) { if (e.type === 'pointercancel') return; const n = P.frame(), old = T.marks.find(m => m.n === n); T.marks = T.marks.filter(m => m !== old).concat({ n, ...spot }); taps.push({ n, old }); marked(); if (hop) P.toFrame(Math.min(n + hop, Math.floor(P.v.duration * P.fps) - 1)); return; } if (ball) { const b = rest.querySelector('#search'); if (b) b.disabled = false; } else setTimeout(() => { if (mode === 'fix' && alive()) { save(); draw(); } }, 60); };
+  P.cv.onpointerup = P.cv.onpointercancel = () => { if (!drag) return; const ball = drag === 'ball'; drag = null; loupe.hidden = true;
+    if (ball) { const b = rest.querySelector('#search'); if (b) b.disabled = false; } else setTimeout(() => { if (mode === 'fix' && alive()) { save(); draw(); } }, 60); };
   rebuild(); draw();
   if (!T.cam) await search(); else { P.from = Math.max(0, zero() - 1.2); await P.seek(zero()); }
 }
@@ -919,7 +900,7 @@ addEventListener('unhandledrejection', e => { console.error(e.reason); toast('So
 document.addEventListener('visibilitychange', () => { if (!document.hidden && (clock.end || metro.playing)) stayAwake(true); });
 if ('serviceWorker' in navigator) {
   // Update to a new version by itself: look for one each time the app is opened, and reload once nothing is running.
-  const busy = () => document.querySelector('.sheet') || clock.end || metro.playing || /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName), had = !!navigator.serviceWorker.controller;
+  const busy = () => document.querySelector('.sheet, .guide') || clock.end || metro.playing || /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName), had = !!navigator.serviceWorker.controller;
   navigator.serviceWorker.addEventListener('controllerchange', () => { if (!had) return; const go = () => busy() ? setTimeout(go, 3000) : location.reload(); go(); });
   document.addEventListener('visibilitychange', () => { if (!document.hidden && !busy()) navigator.serviceWorker.getRegistration().then(r => r?.update()).catch(() => {}); });
 }
