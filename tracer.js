@@ -35,7 +35,6 @@ function view(q, typ, cam, frame) {
   return { T, at, late: (q[7] - 0.5) * frame };
 }
 const highest = f => { let b = { y: 9 }; for (let i = 0; i <= 80; i++) { const s = f.T * (i / 80) ** 1.5, p = f.at(s); if (p.y < b.y) b = { ...p, s }; } return b; };
-const crossing = (f, y, end) => { let a = 0, b = end; for (let i = 0; i < 24; i++) { const m = (a + b) / 2; if (f.at(m).y > y) a = m; else b = m; } return b; };
 
 /** Solves a small set of equations (Gauss-Newton step). */
 function solve(A, b) {
@@ -47,16 +46,15 @@ function solve(A, b) {
   return A.map((r, i) => r[n] / r[i]);
 }
 export function fitView(T, slow) {
-  const typ = TYPICAL[T.club] || TYPICAL['7i'], frame = 1 / (T.fps || 30), found = T.found || [], hand = T.dir || T.top || T.land;
+  const typ = TYPICAL[T.club] || TYPICAL['7i'], frame = 1 / (T.fps || 30), found = T.found || [], hand = T.top || T.land;
   let near = 0.03;                                               // how far off a tracked point may be: loose at first, so that the search does not get stuck
   const wrong = q => {
     const f = view(q, typ, T.cam, frame / slow), r = q.map((v, i) => v / (SPREAD[i] * (hand && i > 0 && i < 4 ? 2 : 1)));
-    for (const p of found) { const g = f.at(p.t / slow + f.late), d = Math.hypot(g.x - p.x, g.y - p.y) / near, w = d > 3 ? Math.sqrt(3 / d) : 1; r.push(w * (g.x - p.x) / near, w * (g.y - p.y) / near); }
+    for (const p of found) { const g = f.at(p.t / slow + f.late), d = Math.hypot(g.x - p.x, g.y - p.y) / near, w = (p.w || 1) * (d > 3 ? Math.sqrt(3 / d) : 1); r.push(w * (g.x - p.x) / near, w * (g.y - p.y) / near); }
     if (hand) {
       const top = highest(f), end = f.at(f.T);
       if (T.top) r.push((top.x - T.top.x) / 0.01, (top.y - T.top.y) / 0.01);
       if (T.land) r.push((end.x - T.land.x) / 0.01, (end.y - T.land.y) / 0.01);
-      if (T.dir) r.push((f.at(crossing(f, T.dir.y, top.s)).x - T.dir.x) / 0.01);
     }
     return r;
   };
@@ -73,49 +71,48 @@ export function fitView(T, slow) {
   return { ...view(q, typ, T.cam, frame / slow), q, cost, slow };
 }
 
+/** Everything known about where the ball was, relative to the tee and in time order. Tracked points that disagree with the nearest tap are left out. */
+export function pointsOf(T) {
+  const a = T.asp, found = T.found || [], taps = (T.marks || []).map(m => ({ t: (m.n - T.impact) / (T.fps || 30), x: m.x - T.tee.x, y: (m.y - T.tee.y) * a, w: 1.6, tap: true })).filter(p => p.t > 0).sort((p, q) => p.t - q.t);
+  if (!taps.length) return found;
+  const bad = taps.map(p => { const i = found.findIndex(q => q.t >= p.t), q = found[i], o = found[i - 1]; if (i < 1) return i === 0 && Math.hypot(q.x - p.x, q.y - p.y) > 0.25 || i < 0 && found.length > 0 && p.t - found.at(-1).t < 0.1 && Math.hypot(found.at(-1).x - p.x, found.at(-1).y - p.y) > 0.05; const u = (p.t - o.t) / (q.t - o.t || 1); return Math.hypot(o.x + (q.x - o.x) * u - p.x, o.y + (q.y - o.y) * u - p.y) > 0.012; });
+  // One tap that disagrees replaces the points around it. Two or more mean that the tracking went wrong there.
+  const many = bad.filter(Boolean).length > 1, keep = found.filter(q => { let b = 0; taps.forEach((p, i) => { if (Math.abs(p.t - q.t) < Math.abs(taps[b].t - q.t)) b = i; }); return !(bad[b] && (many || Math.abs(taps[b].t - q.t) < 0.13 * (T.slow || 1))) && taps.every(p => Math.abs(p.t - q.t) > 0.001); });
+  return [...keep, ...taps].sort((p, q) => p.t - q.t);
+}
+
 /** How many times slower than real life the video plays, judged from how fast the ball leaves. */
 export function guessSlow(T) {
-  if (!T.found?.length || T.fps >= 100) return 1;
-  return [1, 4, 8].map(s => ({ s, c: fitView(T, s).cost + (s === 1 ? 0 : 6) })).sort((a, b) => a.c - b.c)[0].s;
+  if (T.fps >= 100) return 1;
+  const found = pointsOf(T); if (found.length < 3) return 1;
+  return [1, 4, 8].map(s => ({ s, c: fitView({ ...T, found, top: null, land: null }, s).cost + (s === 1 ? 0 : 6) })).sort((a, b) => a.c - b.c)[0].s;
 }
 
 /**
- * The whole flight. T: { cam, fps, club, found: [{t,x,y}], slow, pace, clip (seconds of video after the strike), dir, top, land (points moved by hand) }.
- * Where the ball was tracked the line follows it. The rest is worked out from the flight of a real ball.
+ * The whole flight. T: { cam, tee, impact, fps, club, found: [{t,x,y}], marks: [{n,x,y}] (frames where the golfer tapped the ball, 0 to 1 in the picture), slow, pace, clip (seconds of video after the strike), top, land (points moved by hand) }.
+ * Where the ball was tracked or tapped the line follows it. Between those moments and after them it is the flight of a real ball.
  */
 export function buildCurve(T) {
   if (!T.cam) return null;
-  const slow = T.slow || 1, pace = T.pace || 1;
-  let f = fitView(T, slow), found = T.found || [];
-  const moved = T.dir || T.top || T.land;
-  // Points moved far away from the tracked ball mean that the wrong thing was tracked.
-  if (moved && found.length && found.reduce((a, p) => { const g = f.at(p.t / slow + f.late); return a + Math.hypot(g.x - p.x, g.y - p.y); }, 0) / found.length > 0.02) { found = []; f = fitView({ ...T, found }, slow); }
-  const top = highest(f), seen = found.length ? found.at(-1).t / slow + f.late : 0;
-  // Small corrections, so that the line goes exactly through the points moved by hand. They are spread along the line, not over time, so the speed stays right.
+  const slow = T.slow || 1, pace = T.pace || 1, all = pointsOf(T), taps = all.filter(p => p.tap);
+  let pts = all, f = fitView({ ...T, found: pts }, slow);
+  // Top or landing moved far away from the tracked ball means that the wrong thing was tracked. Taps always count.
+  const auto = pts.filter(p => !p.tap);
+  if ((T.top || T.land) && auto.length && auto.reduce((a, p) => { const g = f.at(p.t / slow + f.late); return a + Math.hypot(g.x - p.x, g.y - p.y); }, 0) / auto.length > 0.02) { pts = taps; f = fitView({ ...T, found: pts }, slow); }
+  const top = highest(f), seen = pts.length ? Math.min(f.T, pts.at(-1).t / slow + f.late) : 0;
   const N = 200, len = [0], S = i => f.T * (i / N) ** 1.5; let a = f.at(0); for (let i = 1; i <= N; i++) { const b = f.at(S(i)); len.push(len[i - 1] + Math.hypot(b.x - a.x, b.y - a.y)); a = b; }
-  const along = s => { const u = N * (Math.max(0, Math.min(f.T, s)) / f.T) ** (1 / 1.5), i = Math.min(N - 1, Math.floor(u)); return len[i] + (len[i + 1] - len[i]) * (u - i); };
-  const fix = [{ l: 0, x: 0, y: 0 }], add = (s, p, y = true) => { const g = f.at(s); fix.push({ l: along(s), x: p.x - g.x, y: y ? p.y - g.y : 0 }); };
-  if (T.dir) add(crossing(f, T.dir.y, top.s), T.dir, false);
-  if (T.top) add(top.s, T.top);
-  if (T.land) add(f.T, T.land);
-  // What is left between the worked-out flight and the tracked ball, smoothed. It fades out after the last point.
-  const left = found.map(p => { const s = p.t / slow + f.late, g = f.at(s); return { s, x: p.x - g.x, y: p.y - g.y }; }).filter(p => p.s > 0 && Math.hypot(p.x, p.y) < 0.03), gap = left.length > 1 ? (left.at(-1).s - left[0].s) / (left.length - 1) * 1.2 : 1, endL = left.length ? along(left.at(-1).s) : 0;
-  const near = s => {
-    if (left.length < 5) return { x: 0, y: 0 };
-    const c = Math.min(s, left.at(-1).s); let w = 1e-9, x = 0, y = 0; for (const p of [{ s: 0, x: 0, y: 0 }, ...left]) { const v = Math.exp(-(((p.s - c) / gap) ** 2) / 2); w += v; x += v * p.x; y += v * p.y; }
-    const fade = s <= c ? 1 : Math.max(0, 1 - (along(s) - endL) / Math.max(0.05, len[N] - endL)) ** 2; return { x: x / w * fade, y: y / w * fade };
-  };
-  const pos = s => {
-    const m = f.at(s), n = moved ? { x: 0, y: 0 } : near(s), g = { ...m, x: m.x + n.x, y: m.y + n.y }; if (fix.length < 2) return g;
-    const l = along(s), i = fix.findIndex(q => q.l >= l); if (i === 0) return g; if (i < 0) return { ...g, x: g.x + fix.at(-1).x, y: g.y + fix.at(-1).y };
-    const p = fix[i - 1], q = fix[i]; let u = (l - p.l) / (q.l - p.l || 1); u *= u * (3 - 2 * u);
-    return { ...g, x: g.x + p.x + (q.x - p.x) * u, y: g.y + p.y + (q.y - p.y) * u };
-  };
+  const along = s => { const u = N * (Math.max(0, Math.min(f.T, s)) / f.T) ** (1 / 1.5), i = Math.min(N - 1, Math.floor(u)); return (len[i] + (len[i + 1] - len[i]) * (u - i)) / len[N]; };
+  // What is left between the worked-out flight and the points is spread out as one smooth bend, so no single point can put a kink in the line.
+  const off = [{ l: 0, x: 0, y: 0, e: 0.0005 }], add = (s, p, e, most) => { const g = f.at(s), x = p.x - g.x, y = p.y - g.y, k = Math.min(1, most / (Math.hypot(x, y) || 1)); off.push({ l: along(s), x: x * k, y: y * k, e }); };
+  for (const p of pts) { const s = p.t / slow + f.late, g = f.at(s); if (s > 0 && (p.tap || Math.hypot(p.x - g.x, p.y - g.y) < 0.03)) add(s, p, p.tap ? 0.0025 : 0.004, 0.05); }
+  if (T.top) add(top.s, T.top, 0.003, 0.04);
+  if (T.land) add(f.T, T.land, 0.003, 0.04);
+  const wide = l => Math.exp(-((l / 0.22) ** 2) / 2), K = off.map((p, i) => off.map((q, j) => 0.0025 * wide(p.l - q.l) + (i === j ? p.e ** 2 : 0))), kx = off.length > 1 ? solve(K, off.map(p => p.x)) : [0], ky = off.length > 1 ? solve(K, off.map(p => p.y)) : [0];
+  const pos = s => { const g = f.at(s), l = along(s); let x = 0, y = 0; for (let i = 0; i < off.length; i++) { const k = 0.0025 * wide(l - off[i].l); x += k * kx[i]; y += k * ky[i]; } return { ...g, x: g.x + x, y: g.y + y }; };
   // Video time to flight time. After the clip ends, the rest plays at normal speed.
   const clip = T.clip ?? 1e9, stretch = s => s <= seen ? s : seen + (s - seen) * pace, real = t => stretch((t <= clip ? t / slow : clip / slow + t - clip) + f.late);
   const need = (f.T <= seen ? f.T : seen + (f.T - seen) / pace) - f.late, end = need * slow <= clip ? need * slow : clip + need - clip / slow;
-  const peak = T.top ? { ...pos(top.s), s: top.s } : (() => { let b = { y: 9 }; for (let i = 0; i <= 80; i++) { const s = f.T * (i / 80) ** 1.5, p = pos(s); if (p.y < b.y) b = { ...p, s }; } return b; })();
-  return { T: end, air: need, flight: f.T, seen, real, pos, top: peak, land: pos(f.T), dir: pos(crossing({ at: pos }, peak.y * 0.55, peak.s)), tracked: found.length };
+  return { T: end, air: need, flight: f.T, seen, real, pos, top: highest({ T: f.T, at: pos }), land: pos(f.T), tracked: pts.length };
 }
 
 /* ---------- finding things in the video ---------- */
