@@ -651,21 +651,25 @@ async function traceScreen(id, alive) {
   let keep = null;
   /** Close-ups of a few pictures, one at a time, where the golfer shows the app the ball. */
   const openGuide = async () => {
-    run++; P.pause(); const f = P.fps, slow = T.slow || 1, last = Math.floor(P.v.duration * f) - 1, y = asp;
-    const sets = [[0.1, 0.2, 0.35, 0.55, 0.9], [0.07, 0.15, 0.27, 0.45, 0.7], [0.12, 0.23, 0.4, 0.62, 1.1]].map(s => [...new Set(s.map(t => T.impact + Math.max(1, Math.round(t * slow * f))))].filter(n => n < last)).filter(s => s.length);
-    if (!sets.length) return toast('The video ends too soon after the strike.');
+    run++; P.pause(); const f = P.fps, slow = () => T.slow || 1, last = Math.floor(P.v.duration * f) - 1, y = asp;
+    /** Pictures in which the ball should be easiest to see. In a short video they are closer together. */
+    const room = () => Math.min(last - 1 - T.impact, Math.round(1.6 * slow() * f)), pictures = () => { const k = Math.min(1, room() / (0.9 * slow() * f)); return [...new Set([0.1, 0.2, 0.35, 0.55, 0.9].map(t => T.impact + Math.max(1, Math.round(t * k * slow() * f))))].filter(n => n < last); };
+    /** The middle of the gap after picture `near`, or of the largest gap. Early gaps count more, because the ball is fastest there. The very first picture is left out: the ball is a blur. */
+    const more = (ns, near) => { const a = [T.impact + 1, ...new Set(ns), T.impact + room() + 1].filter((n, i, q) => !i || n > q[i - 1]), gaps = a.slice(1).map((n, i) => ({ lo: a[i], hi: n, w: Math.sqrt(n - T.impact) - Math.sqrt(a[i] - T.impact) })).filter(q => q.hi - q.lo > 1).sort((p, q) => q.w - p.w), g = gaps.find(q => q.lo === near) || gaps[0]; return g ? Math.max(g.lo + 1, Math.min(g.hi - 1, T.impact + Math.round(((Math.sqrt(g.lo - T.impact) + Math.sqrt(g.hi - T.impact)) / 2) ** 2))) : null; };
+    if (!pictures().length) return toast('The video ends too soon after the strike.');
     const guess = n => { const p = curve.pos(Math.min(curve.flight, curve.real((n - T.impact) / f))), k = q => Math.max(0.02, Math.min(0.98, q)); return { x: k(T.tee.x + p.x), y: k(T.tee.y + p.y / y) }; };
     // Compare with a picture in which the ball has clearly moved: the next one just after the strike, further away once the ball looks slow.
-    const gap = n => { const a = guess(n); let d = 1; for (; d < 8 * slow; d++) { const q = guess(n + d); if (Math.hypot(q.x - a.x, (q.y - a.y) * y) > 0.008) break; } return Math.max(1, Math.min(Math.round(d), n - T.impact, Math.round(0.2 * f * slow))); };
-    const ok = await guide(P.v, t => { P.pause(); return seekTo(P.v, t); }, { fps: f, frames: last + 1, sets, gap, guess, tee: () => T.tee, colour: () => T.colour, curve: () => curve, get: n => T.marks.find(m => m.n === n), tracked: n => T.found.some(p => Math.abs(p.t * f + T.impact - n) < 1.5 * slow),
-      set: (n, m) => { T.marks = T.marks.filter(q => q.n !== n).concat(m ? [{ n, ...m }] : []); marked(); } });
+    const gap = n => { const a = guess(n); let d = 1; for (; d < 8 * slow(); d++) { const q = guess(n + d); if (Math.hypot(q.x - a.x, (q.y - a.y) * y) > 0.008) break; } return Math.max(1, Math.min(Math.round(d), n - T.impact, Math.round(0.2 * f * slow()))); };
+    const ok = await guide(P.v, t => { P.pause(); return seekTo(P.v, t); }, { fps: f, frames: last + 1, pictures, more, first: () => T.impact + 1, gap, guess, tee: () => T.tee, colour: () => T.colour, curve: () => curve, get: n => T.marks.find(m => m.n === n), tracked: n => T.found.some(p => Math.abs(p.t * f + T.impact - n) < 1.5 * slow()),
+      set: (n, m) => { T.marks = T.marks.filter(q => q.n !== n).concat(m ? [{ n, ...m }] : []); marked(); },
+      refind: async (opt, say) => { const r = await find(opt, say); if (r) { use(r); T.marks = T.marks.filter(m => m.n > T.impact); marked(); } return !!r; } });
     if (!alive()) return; draw(); if (ok) watch();
   };
   /** After a change in the taps: work out the line again. */
   const marked = () => { T.marks.sort((a, b) => a.n - b.n); if (T.marks.length > 3 && !T.setSlow) T.slow = guessSlow({ ...T, asp, fps: P.fps, club: rec.club }); save(); rebuild(); };
 
-  async function search(opt = {}) {
-    P.pause(); busy = true; draw();
+  /** Runs the search. Null when nothing was found. */
+  async function find(opt, say) {
     const v = P.v, c = document.createElement('canvas'), g = c.getContext('2d', { willReadFrequently: true });
     // Like seekTo, but listens for the new picture before asking for it, so there is less waiting.
     const jump = t => new Promise(ok => { let k = setTimeout(ok, 1500); const end = () => { clearTimeout(k); ok(); }; if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(end); v.addEventListener('seeked', () => { clearTimeout(k); k = setTimeout(ok, v.requestVideoFrameCallback ? 140 : 0); }, { once: true }); v.currentTime = t; });
@@ -680,12 +684,19 @@ async function traceScreen(id, alive) {
     let r = null;
     try {
       await stayAwake(true);
-      r = await traceShot(grab, { frames: Math.floor(v.duration * P.fps), fps: P.fps, w: v.videoWidth, h: v.videoHeight, club: rec.club }, { ...opt, say: x => { const i = rest.querySelector('.bar i'); if (i) i.style.width = x * 100 + '%'; } });
+      r = await traceShot(grab, { frames: Math.floor(v.duration * P.fps), fps: P.fps, w: v.videoWidth, h: v.videoHeight, club: rec.club }, { ...opt, say });
     } catch (e) { if (e.message !== 'left') console.error(e); } finally { stayAwake(false); }
+    return r;
+  }
+  /** Takes over what the search found. */
+  const use = r => { Object.assign(T, { tee: r.tee, impact: r.impact, found: r.found, cam: r.cam, top: null, land: null, pace: 1 }); T.slow = guessSlow({ ...T, asp, fps: P.fps, club: rec.club }); T.setSlow = false; T.saved = true; };
+  async function search(opt = {}) {
+    P.pause(); busy = true; draw();
+    const r = await find(opt, x => { const i = rest.querySelector('.bar i'); if (i) i.style.width = x * 100 + '%'; });
     if (!alive()) return;
     busy = false;
     if (!r) { mode = 'ball'; T.tee = opt.at || keep || null; rebuild(); draw(); toast(opt.at ? 'The ball was not seen leaving. Move to the last frame with the ball on the ground, then try again.' : 'The ball was not found. Please touch it.'); if (opt.at && T.tee) manual(); return; }
-    Object.assign(T, { tee: r.tee, impact: r.impact, found: r.found, cam: r.cam, top: null, land: null, pace: 1 }); T.slow = guessSlow({ ...T, asp, fps: P.fps, club: rec.club }); T.setSlow = false; T.saved = true;
+    use(r);
     mode = ''; save(); rebuild(); draw(); await watch();
   }
   /** The search did not see the ball leave, so the golfer sets the moment. */

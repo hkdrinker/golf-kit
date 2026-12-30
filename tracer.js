@@ -141,15 +141,16 @@ export function movingSpots(prev, cur, next, W, H, { threshold = 14, most = 140 
  */
 export function findFlight(frames, tee, W, fps) {
   const list = [];
-  for (const f of frames) for (const p of f.spots) { const x = (p.x - tee.x) / W, y = (p.y - tee.y) / W, r = Math.hypot(x, y); if (y < -0.03 && Math.abs(x) < -y * 0.7) list.push({ i: f.i, t: f.i / fps, x, y, r, a: Math.atan2(x, -y) }); }
+  for (const f of frames) for (const p of f.spots) { const x = (p.x - tee.x) / W, y = (p.y - tee.y) / W, r = Math.hypot(x, y); if (y < -0.03 && Math.abs(x) < -y * 0.7) list.push({ i: f.i, t: f.i / fps, x, y, r, n: p.n, a: Math.atan2(x, -y) }); }
   const early = list.filter(p => p.i <= frames[0].i * 7), byFrame = new Map(); for (const p of list) byFrame.set(p.i, [...(byFrame.get(p.i) || []), p]);
-  let best = null;
+  let best = null; const each = frames[0].i;
   const follow = (a, g, k, late) => {
-    let q = 0; const hit = [], sin = Math.sin(a), cos = Math.cos(a);
+    let q = 0, o = null; const hit = [], sin = Math.sin(a), cos = Math.cos(a);
     for (const [i, ps] of byFrame) {
-      const t = i / fps - late; if (t <= 0) continue; const r = g * t / (1 + k * t), tol = 0.006 + 0.012 * r; let b = null, bd = tol;
-      for (const p of ps) { const along = p.x * sin - p.y * cos, d = Math.hypot((along - r) * 0.8, p.x * cos + p.y * sin); if (d < bd) { bd = d; b = p; } }
-      if (b) { hit.push(b); q += 1 - 0.6 * bd / tol; }
+      const t = i / fps - late; if (t <= 0) continue; const r = g * t / (1 + k * t), tol = 0.006 + 0.012 * r; let b = null, bd = tol, crowd = 0;
+      for (const p of ps) { const along = p.x * sin - p.y * cos, d = Math.hypot((along - r) * 0.8, p.x * cos + p.y * sin); if (d < tol * 4) crowd++; if (d < bd) { bd = d; b = p; } }
+      // A ball is there in nearly every picture and gets smaller bit by bit. Pieces of a club, a glove or clothes come and go, jump in size, and have others around them.
+      if (b) { hit.push(b); q += (1 - 0.6 * bd / tol) * (o ? Math.exp(-0.7 * Math.max(0, Math.abs(Math.log(b.n / o.n)) - 0.35)) / Math.sqrt(Math.max(1, (i - o.i) / each)) : 0.5) / (1 + 0.4 * (crowd - 1)); o = b; }
     }
     return { q, hit };
   };
@@ -164,7 +165,7 @@ export function findFlight(frames, tee, W, fps) {
   }
   if (!best) return null;
   const run = []; for (const p of best.hit.sort((x, y) => x.i - y.i)) { if (run.length && (p.i - run.at(-1).i > 4 * frames[0].i || p.r < run.at(-1).r - 0.004)) break; run.push(p); }
-  if (run.length < 6 || run[0].i > 5 * frames[0].i || best.q < 7) return null;
+  if (run.length < 6 || run[0].i > 5 * frames[0].i || best.q < 4) return null;
   return { points: run.map(({ i, t, x, y }) => ({ i, t, x, y })), q: best.q };
 }
 
@@ -224,8 +225,9 @@ export function ballsThatLeft(pics, W, H) {
       // A ball does not change at all while it lies there, and nor does the empty ground afterwards. Clothes, shoes and shadows do.
       const still = (list, k) => list.reduce((a, p) => a + (spots.every((i, m) => Math.abs(p[i] - base[m][k]) < 5 + light * 0.15) ? 1 : 0), 0) / Math.max(7, list.length), before = still(pics.slice(Math.max(0, s - 10), s), 0), later = still(pics.slice(s, s + 14), 1);
       if (before < 0.4 || later < 0.5) continue;
-      const e = { x, y, r, s, score: Math.min(60, light) / 120 + before + 2 * later, from: s - 1, to: s };
-      for (let k = s - 1; k >= 0; k--) if (here(pics[k])) { e.from = k; break; }
+      const e = { x, y, r, s, like: Math.min(1, size / W / 0.014) * Math.max(0.3, Math.min(1, light / (2.5 * (ring[10] - ring[1]) + 1))), score: Math.min(60, light) / 120 + before + 2 * later, from: s - 1, to: s };
+      while (e.to < N - 1 && here(pics[e.to])) e.to++;          // near the end of a short video the change is noticed a little early
+      for (let k = e.to - 1; k >= 0; k--) if (here(pics[k])) { e.from = k; break; }
       const same = seen.find(o => Math.hypot(o.x - x, o.y - y) < W * 0.012); if (!same) seen.push(e); else if (e.score > same.score) Object.assign(same, e);
     }
   }
@@ -251,7 +253,7 @@ export async function traceShot(grab, info, { at = null, strike = null, say = ()
     for (const f of pick) { const p = await grab(f, W1); H = p.H; pics.push(p.grey); say(0.5 * pics.length / n); }
     let balls = ballsThatLeft(pics, W1, H);
     if (at) { const near = balls.filter(b => Math.hypot(b.x / W1 - at.x, (b.y / H - at.y) * h / w) < 0.05); balls = near; }
-    list = balls.map(b => ({ tee: { x: b.x / W1, y: b.y / H }, strike: async () => {
+    list = balls.map(b => ({ like: b.like, score: b.score, tee: { x: b.x / W1, y: b.y / H }, strike: async () => {
       let lo = pick[b.from], hi = pick[b.to], last;
       if (b.to > b.from + 3) lo = pick[b.to - 3];          // a club or foot hid the ball for a while
       // Halve the gap until the last picture with the ball is found.
@@ -271,10 +273,11 @@ export async function traceShot(grab, info, { at = null, strike = null, say = ()
       for (let i = 1; i <= many; i++) { const d = await grab(c.impact + (i + 1) * s, W2); spots.push({ i: i * s, spots: movingSpots(a.grey, b.grey, d.grey, W2, a.H) }); a = b; b = d; say(0.6 + 0.25 * (k + i / many) / list.length); }
       const q = findFlight(spots, { x: c.tee.x * W2, y: c.tee.y * a.H }, W2, fps); if (q && (!r || q.q > r.q)) r = { ...q, step: s }; if (r?.points.length >= 7) break;
     }
-    if (r && (!best || r.q > best.q)) best = { ...c, ...r };
-    if (best && (best.q > 10 || k > 2)) break;                  // a clear flight: no need to try the other places
+    if (r) r.q *= c.like ?? 1; if (r && (r.q > 1.8 || at) && (!best || r.q > best.q)) best = { ...c, ...r };
+    if (best && (best.q > 6 || k > 2)) break;                  // a clear flight: no need to try the other places
   }
-  if (!best) return at && list.length ? { tee: list[0].tee, impact: list[0].impact, found: [], cam: cam(list[0].tee) } : null;
+  // No flight seen: still start from a thing that looks just like a ball, or from where the golfer pointed.
+  if (!best) { const c = at ? list[0] : list.find(c => c.like > 0.9 && c.score > 2.6); return c ? { tee: c.tee, impact: c.impact, found: [], cam: cam(c.tee) } : null; }
   // The ball is found. Follow it on, at full size, in the part of the picture where it should be.
   const out = { tee: best.tee, impact: best.impact, found: best.points, cam: cam(best.tee) };
   const T = { ...out, fps, club: info.club }; T.slow = guessSlow(T);
