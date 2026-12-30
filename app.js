@@ -345,7 +345,7 @@ async function player(rec, { onPaint, speeds = [1, 0.5, 0.25, 0.1], alive }) {
   main.prepend(box);
   const v = box.querySelector('video'), cv = box.querySelector('canvas'), bar = box.querySelector('.scrub'), q = a => box.querySelector(`[data-a=${a}]`);
   watchFrames(v);
-  const P = { box, v, cv, file: f, fps: rec.fps || 30, stage: box.querySelector('.stage'), extra: 0, speed: 1, over: 0 };
+  const P = { box, v, cv, file: f, fps: rec.fps || 30, stage: box.querySelector('.stage'), speed: 1 };
   let raf = 0, dead = false, dpr = Math.min(3, devicePixelRatio || 1);
   P.fit = () => {
     if (!v.videoWidth || dead) return;
@@ -353,25 +353,24 @@ async function player(rec, { onPaint, speeds = [1, 0.5, 0.25, 0.1], alive }) {
     cv.style.left = r.left - s.left + 'px'; cv.style.top = r.top - s.top + 'px'; cv.style.width = r.width + 'px'; cv.style.height = r.height + 'px';
     cv.width = Math.round(r.width * dpr); cv.height = Math.round(r.height * dpr); P.paint();
   };
-  P.paint = () => { if (dead) return; const g = cv.getContext('2d'); g.clearRect(0, 0, cv.width, cv.height); onPaint?.(g, cv.width, cv.height, shownTime(v, P.fps) + P.over); };
+  P.paint = () => { if (dead) return; const g = cv.getContext('2d'); g.clearRect(0, 0, cv.width, cv.height); onPaint?.(g, cv.width, cv.height, shownTime(v, P.fps)); };
   const label = () => { box.querySelector('.time').textContent = `${v.currentTime.toFixed(2)} s of ${(v.duration || 0).toFixed(2)} s`; q('play').textContent = v.paused && !P.running ? 'Play' : 'Pause'; };
   P.sync = () => { bar.value = v.duration ? v.currentTime / v.duration * 1000 : 0; label(); P.paint(); };
-  let lastT = 0;
-  const loop = now => {
+  const loop = () => {
     if (dead) return;
-    if (v.ended && P.over < P.extra) { P.over += (now - lastT) / 1000 * P.speed; }        // keep drawing after the clip ends
-    else if (v.ended || (v.paused && !v.ended)) { P.running = false; P.sync(); return; }
-    lastT = now; P.sync(); raf = requestAnimationFrame(loop);
+    if (v.ended || v.paused) { P.running = false; P.sync(); return; }
+    P.sync(); raf = requestAnimationFrame(loop);
   };
-  P.play = async () => { if (v.ended || v.currentTime >= v.duration - 0.05) { P.over = 0; v.currentTime = P.from || 0; } v.playbackRate = P.speed; try { await v.play(); } catch { return toast('The video could not play.'); } P.running = true; lastT = performance.now(); cancelAnimationFrame(raf); raf = requestAnimationFrame(loop); };
+  P.play = async () => { if (v.ended || v.currentTime >= v.duration - 0.05) { v.currentTime = P.from || 0; } v.playbackRate = P.speed; try { await v.play(); } catch { return toast('The video could not play.'); } P.running = true; cancelAnimationFrame(raf); raf = requestAnimationFrame(loop); };
   P.pause = () => { v.pause(); P.running = false; cancelAnimationFrame(raf); label(); };
   let want = null, seeking = false;
-  P.seek = async t => { P.pause(); P.over = 0; want = t; if (seeking) return; seeking = true; while (want != null && !dead) { const w = want; want = null; await seekTo(v, w); P.sync(); } seeking = false; };
+  P.seek = async t => { P.pause(); want = t; if (seeking) return; seeking = true; while (want != null && !dead) { const w = want; want = null; await seekTo(v, w); P.sync(); } seeking = false; };
   P.frame = () => Math.floor(v.currentTime * P.fps + 0.01);
   P.toFrame = n => P.seek((n + 0.5) / P.fps);
   q('play').onclick = () => P.running ? P.pause() : P.play();
-  q('back').onclick = () => P.toFrame(Math.max(0, P.frame() - 1));
-  q('fwd').onclick = () => P.toFrame(P.frame() + 1);
+  const at = () => want == null ? P.frame() : Math.floor(want * P.fps + 0.01);          // count quick taps that the video has not caught up with yet
+  q('back').onclick = () => P.toFrame(Math.max(0, at() - 1));
+  q('fwd').onclick = () => P.toFrame(Math.min(at() + 1, Math.floor(v.duration * P.fps) - 1));
   q('rate').onclick = () => { P.speed = speeds[(speeds.indexOf(P.speed) + 1) % speeds.length]; v.playbackRate = P.speed; q('rate').textContent = P.speed + '×'; };
   bar.oninput = () => P.seek(bar.value / 1000 * v.duration);
   const onSize = () => P.fit(); addEventListener('resize', onSize);
@@ -586,7 +585,7 @@ async function traceScreen(id, alive) {
   T.marks ??= []; T.dir = null;          // T.dir: the Direction point of version 12, no longer used
   let mode = '', drag = null, curve = null, asp = 1, P = null, busy = false, zoom = 3, hop = 2, taps = [];
   const zero = () => (T.impact + 0.5) / (rec.fps || 30);          // video time of the last frame with the ball on the ground
-  const rebuild = () => { curve = T.tee && T.cam ? buildCurve({ ...T, asp, club: rec.club, fps: rec.fps, clip: Math.max(0.1, P.v.duration - zero()) }) : null; P.extra = curve ? Math.max(0, zero() + curve.T + 0.8 - P.v.duration) : 0; P.paint(); look(); };
+  const rebuild = () => { curve = T.tee && T.cam ? buildCurve({ ...T, asp, club: rec.club, fps: rec.fps, clip: Math.max(0.1, P.v.duration - zero()) }) : null; P.paint(); look(); };
   const shown = (p, tee, W, H) => ({ x: Math.max(W * 0.04, Math.min(W * 0.96, tee.x + p.x * W)), y: Math.max(W * 0.05, Math.min(H - W * 0.04, tee.y + p.y * W)) });
   const paint = (g, W, HH, t) => {
     if (!T.tee) return;
@@ -744,7 +743,7 @@ async function traceScreen(id, alive) {
 
 function exportVideo(rec, P, curve, zero) {
   const v = P.v, T = rec.trace, s = Math.min(1, 1920 / Math.max(v.videoWidth, v.videoHeight)), W = v.videoWidth * s, H = v.videoHeight * s;
-  return recordVideo(P, { name: `golf-shot-${rec.date}`, width: W, height: H, from: Math.max(0, zero - 2), end: zero + (curve?.T || 0) + 1,
+  return recordVideo(P, { name: `golf-shot-${rec.date}`, width: W, height: H, from: Math.max(0, zero - 2), end: Math.min(v.duration, zero + (curve?.T || 0) + 1),
     frame: (g, t, w, h) => { g.drawImage(v, 0, 0, w, h); drawTrace(g, curve, t - zero, { x: T.tee.x * w, y: T.tee.y * h }, w, T.colour); if (T.banner) drawBanner(g, w, rec.club, T.carry, T.colour); } });
 }
 /** Plays the clip onto a canvas, with drawings on top, and records it on the phone. */
