@@ -5,7 +5,7 @@ A golf practice app for iPhone that works without internet. Everything stays on 
 - **Plan:** a 45-minute simulator or range session, or a course plan, built by fixed rules from the latest shot data
 - **Shots:** imports Trackman PDF reports, or typed averages
 - **Swings:** video library with slow motion, frame steps and drawing. Body and club head tracking on the phone measures the swing, compares it with good players, and makes a coach video and a one-page report. Two camera angles: behind the ball and facing the ball
-- **Tracer:** finds the ball in a tripod video and draws its flight
+- **Tracer:** finds the ball, the strike and the early flight by itself in a tripod video, works out the rest from the flight of a real ball, and draws a tapering line in time with it
 - **Tempo:** a metronome set in beats a minute or seconds apart
 - **Save to vault:** makes Obsidian notes and hands them to the iPhone share list, only when you tap the button
 

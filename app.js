@@ -6,7 +6,7 @@ import { APP, ANALYSIS, ANGLES, LEVEL, PHASES, findPhases, closeUp, analyseSwing
 import { findStrike, followClub } from './club.js';
 import { HELP, showFigure } from './figure.js';
 import { POSE_CACHE, poseReady, getPose, tracker } from './pose.js';
-import { movingSpots, findFlight, buildCurve, drawTrace } from './tracer.js';
+import { traceShot, guessSlow, buildCurve, drawTrace, drawBanner } from './tracer.js';
 
 /* ---------- helpers ---------- */
 const $ = s => document.querySelector(s);
@@ -573,105 +573,108 @@ function coachVideo(rec, P, res) {
 }
 
 /* ---------- shot tracer ---------- */
-const COLOURS = [['#ff5a1f', 'Orange'], ['#ffe14a', 'Yellow'], ['#ff3fa4', 'Pink'], ['#ffffff', 'White']];
+const COLOURS = [['#ff2d1f', 'Red'], ['#ff5a1f', 'Orange'], ['#ffe14a', 'Yellow'], ['#ff3fa4', 'Pink'], ['#ffffff', 'White']];
+const PLAYS = [[1, 'Normal'], [2, 'Slow, 2×'], [4, 'Slow, 4×'], [8, 'Slow, 8×']];
 async function traceScreen(id, alive) {
   const rec = S.videos.find(v => v.id === id);
   if (!rec) return location.replace('#tracer');
   head('Trace shot', 'tracer');
   main.innerHTML = '';
-  const T = rec.trace = { tee: null, impact: null, found: [], manual: [], landing: null, apex: null, colour: COLOURS[0][0], hang: 4, ...rec.trace };
-  let step = T.saved ? 4 : T.tee ? 2 : 1, mode = step === 1 ? 'tee' : '', drag = null, curve = null, asp = 1;
-  const zero = () => (T.impact + 0.5) / (rec.fps || 30);          // video time of the marked frame
-  const rebuild = () => { curve = T.tee ? buildCurve(T) : null; if (P) { P.extra = curve ? Math.max(0, zero() + curve.T + 0.6 - P.v.duration) : 0; P.paint(); } };
-  const paint = (g, W, H, t) => {
+  // Traces made before version 12 are kept in .old, and the line is worked out again from the video.
+  if (rec.trace?.v !== 2) rec.trace = { v: 2, tee: null, impact: null, found: [], cam: null, slow: 0, pace: 1, dir: null, top: null, land: null, colour: COLOURS[0][0], banner: false, carry: '', ...(rec.trace?.tee ? { old: rec.trace } : {}) };
+  const T = rec.trace, H = [['dir', 'Direction'], ['top', 'Top'], ['land', 'Landing']];
+  let mode = '', drag = null, curve = null, asp = 1, P = null, busy = false;
+  const zero = () => (T.impact + 0.5) / (rec.fps || 30);          // video time of the last frame with the ball on the ground
+  const rebuild = () => { curve = T.tee && T.cam ? buildCurve({ ...T, club: rec.club, fps: rec.fps, clip: Math.max(0.1, P.v.duration - zero()) }) : null; P.extra = curve ? Math.max(0, zero() + curve.T + 0.8 - P.v.duration) : 0; P.paint(); };
+  const shown = (p, tee, W, H) => ({ x: Math.max(W * 0.04, Math.min(W * 0.96, tee.x + p.x * W)), y: Math.max(W * 0.05, Math.min(H - W * 0.04, tee.y + p.y * W)) });
+  const paint = (g, W, HH, t) => {
     if (!T.tee) return;
-    const tee = { x: T.tee.x * W, y: T.tee.y * H };
-    const editing = step === 3;
-    if (curve) drawTrace(g, curve, editing ? curve.T : t - zero(), tee, W, T.colour);
-    if (step <= 3) { g.strokeStyle = '#fff'; g.lineWidth = 3; g.beginPath(); g.arc(tee.x, tee.y, W * 0.022, 0, 7); g.stroke(); }
-    if (editing && curve) for (const [k, p] of [['Top', curve.top], ['Landing', T.landing]]) {
-      if (!p) continue;
-      const x = tee.x + p.x * W, y = tee.y + p.y * W;
-      g.fillStyle = '#fff'; g.strokeStyle = '#12201a'; g.lineWidth = 4; g.beginPath(); g.arc(x, y, W * 0.026, 0, 7); g.fill(); g.stroke();
-      g.font = `600 ${Math.round(W * 0.04)}px -apple-system,sans-serif`; g.strokeStyle = '#000b'; g.lineWidth = 6; g.textAlign = x > W * 0.75 ? 'right' : 'left';
-      const tx = x + (x > W * 0.75 ? -1 : 1) * W * 0.04; g.strokeText(k, tx, y + W * 0.014); g.fillText(k, tx, y + W * 0.014); g.textAlign = 'left';
+    const tee = { x: T.tee.x * W, y: T.tee.y * HH }, fixing = mode === 'fix';
+    if (curve && mode !== 'ball') drawTrace(g, curve, fixing ? curve.T : t - zero(), tee, W, T.colour);
+    if (T.banner && !fixing && mode !== 'ball') drawBanner(g, W, rec.club, T.carry, T.colour);
+    if (mode === 'ball') { g.strokeStyle = '#fff'; g.lineWidth = 3; g.beginPath(); g.arc(tee.x, tee.y, W * 0.022, 0, 7); g.stroke(); }
+    if (fixing && curve) for (const [k, n] of H) {
+      const { x, y } = shown(curve[k], tee, W, HH), right = x > W * 0.7;
+      g.fillStyle = '#fff'; g.strokeStyle = '#12201a'; g.lineWidth = 4; g.beginPath(); g.arc(x, y, W * 0.027, 0, 7); g.fill(); g.stroke();
+      g.font = `600 ${Math.round(W * 0.042)}px -apple-system,sans-serif`; g.strokeStyle = '#000b'; g.lineWidth = 6; g.textAlign = right ? 'right' : 'left';
+      const tx = x + (right ? -1 : 1) * W * 0.045; g.strokeText(n, tx, y + W * 0.014); g.fillText(n, tx, y + W * 0.014); g.textAlign = 'left';
     }
   };
-  let P = null;
   P = await player(rec, { onPaint: paint, speeds: [1, 0.5, 0.25], alive });
   if (!P || !alive()) return;
   asp = P.v.videoHeight / P.v.videoWidth;
-  if (T.impact != null) { P.from = Math.max(0, zero() - 1); await P.seek(zero()); }
   const loupe = document.createElement('canvas'); loupe.className = 'loupe'; loupe.width = loupe.height = 232; loupe.hidden = true; P.stage.append(loupe);
   const rest = document.createElement('div'); main.append(rest);
   const save = () => put('videos', rec);
-  const go = (s, m = '') => { step = s; mode = m; rebuild(); draw(); };
-  const ready = () => curve && (T.found.length || T.landing || T.manual.length > 1);
-  const draw = () => {
-    P.stage.classList.toggle('view', !mode && step !== 3);
-    const li = (n, t, body) => `<li class="${n === step ? 'on' : ''}"><h3>${n === step ? t : `<button class="txt" style="min-height:0;padding:0;text-align:left" data-step="${n}"${n > 1 && !T.tee || n === 4 && !ready() ? ' disabled' : ''}>${t}</button>`}</h3><div class="body">${body}</div></li>`;
-    rest.innerHTML = `<ol class="steps">
-    ${li(1, 'Mark the ball', `<p class="mute">Move to the last frame where the ball is still on the ground. Then touch the ball. Slide your finger to line up the circle.</p>${T.tee ? '<button class="go" id="teeok">Use this spot</button>' : ''}`)}
-    ${li(2, 'Find the flight', `<div id="find"><p class="mute">The app looks for the ball in the frames after impact.${T.found.length ? ` It found the ball in ${T.found.length} frames.` : ''}</p><div class="row"><button class="go" id="auto">${T.found.length ? 'Search again' : 'Find ball'}</button><button id="hand">Mark by hand</button>${ready() ? '<button id="to3">Next</button>' : ''}</div></div>
-      ${mode === 'manual' ? `<p style="margin-top:12px">Step forward and touch the ball in each frame where you can see it. ${T.manual.length} marked.</p><div class="row"><button id="unman"${T.manual.length ? '' : ' disabled'}>Undo last</button><button class="go" id="manok">Done</button></div>` : ''}`)}
-    ${li(3, 'Set the landing', `<p class="mute">${T.landing ? 'Drag Top and Landing until the line looks right.' : 'Touch the place where the ball lands. If it is out of view, touch the best guess.'}</p>
-      ${T.landing ? `<label>Time in the air, <span id="hs">${T.hang.toFixed(1)}</span> s of video<input type="range" id="hang" min="0.5" max="12" step="0.1" value="${T.hang}"></label>` : ''}
-      <div class="row">${ready() ? `<button class="go" id="to4">Next</button>` : ''}${T.landing ? '<button id="unland">Remove landing</button>' : ''}${T.apex ? '<button id="unapex">Reset top</button>' : ''}</div>`)}
-    ${li(4, 'Watch and share', `<div class="row" style="margin:8px 0 14px" role="group" aria-label="Line colour">${COLOURS.map(([c, n]) => `<button class="sw" data-c="${c}" style="background:${c}" aria-label="${n}" aria-pressed="${T.colour === c}"></button>`).join('')}</div>
-      <div class="row"><button class="go" id="watch">Watch trace</button><button id="export">Make video</button></div><p class="mute" style="margin-top:10px">The line is a picture of the flight, not a measured distance.</p>`)}
-    </ol>${videoFooter(rec)}`;
-    wireFooter(rec, P, 'tracer');
-    const on = (s, f) => { const e = rest.querySelector(s); if (e) e.onclick = f; };
-    rest.querySelectorAll('[data-step]').forEach(b => b.onclick = () => { const s = +b.dataset.step; go(s, s === 1 ? 'tee' : ''); if (s === 1 && T.impact != null) P.toFrame(T.impact); });
-    on('#teeok', () => { go(2); save(); });
-    on('#auto', autoFind);
-    on('#hand', () => { go(2, 'manual'); P.toFrame(T.impact + 1); });
-    on('#unman', () => { T.manual.pop(); save(); rebuild(); draw(); });
-    on('#manok', () => { save(); go(3); });
-    on('#to3', () => go(3)); on('#unapex', () => { T.apex = null; save(); rebuild(); draw(); });
-    on('#to4', () => { T.saved = true; save(); go(4); watch(); });
-    on('#unland', () => { T.landing = T.apex = null; save(); rebuild(); draw(); });
-    on('#watch', watch); on('#export', () => exportVideo(rec, P, curve, zero()));
-    rest.querySelectorAll('[data-c]').forEach(b => b.onclick = () => { T.colour = b.dataset.c; save(); P.paint(); draw(); });
-    const h = rest.querySelector('#hang');
-    if (h) h.oninput = () => { const f = h.value / T.landing.t; T.hang = T.landing.t = +h.value; if (T.apex) T.apex.t *= f; $('#hs').textContent = T.hang.toFixed(1); rebuild(); save(); };
-  };
-  const watch = async () => { P.from = Math.max(0, zero() - 1); await P.seek(P.from); P.play(); };
+  const watch = async () => { P.from = Math.max(0, zero() - 1.2); await P.seek(P.from); if (alive()) P.play(); };
+  const handled = () => T.dir || T.top || T.land || T.pace !== 1;
 
-  async function autoFind() {
-    const box = $('#find'), v = P.v, S1 = Math.min(1, 720 / Math.min(v.videoWidth, v.videoHeight));
-    box.innerHTML = '<p class="mute">Looking for the ball. This takes a few seconds.</p><div class="bar"><i></i></div>';
-    P.pause();
-    const W = Math.round(v.videoWidth * S1), H = Math.round(v.videoHeight * S1), c = document.createElement('canvas'); c.width = W; c.height = H;
-    const g = c.getContext('2d', { willReadFrequently: true });
-    const grey = async n => {
-      await seekTo(v, (n + 0.5) / P.fps); g.drawImage(v, 0, 0, W, H);
-      const d = g.getImageData(0, 0, W, H).data, o = new Uint8Array(W * H);
-      for (let i = 0, j = 0; j < o.length; i += 4, j++) o[j] = (d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 8;
-      return o;
+  const draw = () => {
+    P.stage.classList.toggle('view', !mode);
+    P.box.style.pointerEvents = busy ? 'none' : '';
+    if (busy) { rest.innerHTML = '<h2>Finding your ball</h2><p class="mute">The app looks for the ball, the strike and the flight. Keep the app open.</p><div class="bar"><i></i></div>'; return; }
+    if (mode === 'ball') {
+      rest.innerHTML = `<h2>Touch the ball</h2><p>Move to a moment before the strike, then touch the ball on the ground. Slide your finger to line up the circle.</p><div class="row"><button class="go" id="search"${T.tee ? '' : ' disabled'}>Find the flight</button>${curve ? '<button id="stop">Cancel</button>' : ''}</div>${videoFooter(rec)}`;
+    } else if (mode === 'fix') {
+      rest.innerHTML = `<h2>Fix the line</h2><p class="mute">Drag the white points on the video.</p>
+      <label>Line speed<input type="range" id="pace" min="-1" max="1" step="0.05" value="${Math.log2(T.pace)}"></label><div class="row mute" style="justify-content:space-between"><span>Slower</span><span id="air">${curve.air.toFixed(1)} s in the air</span><span>Faster</span></div>
+      <label style="margin-top:14px">How the video plays<select id="slow">${PLAYS.map(([v, n]) => `<option value="${v}"${v === T.slow ? ' selected' : ''}>${n}</option>`).join('')}</select></label>
+      <div class="row" style="margin-top:16px"><button class="go" id="done">Done</button><button id="undo"${handled() ? '' : ' disabled'}>Undo my changes</button></div>
+      <h2>Line starts at the wrong place or time?</h2><div class="row"><button id="ball">Touch the ball myself</button><button id="now">Ball leaves at this frame</button></div><p class="mute" style="margin-top:8px">For the second button, first move the video to the last frame with the ball on the ground.</p>`;
+    } else {
+      rest.innerHTML = `<div class="row" style="margin-top:14px"><button class="go" id="watch">Watch</button><button class="go" id="export">Make video</button><button id="fix">Fix the line</button></div>
+      <p class="mute" style="margin-top:10px">${T.found.length ? `The line follows your ball for the first ${(curve.seen).toFixed(1)} s. After that the ball was too small to see, so the rest is an estimate from the club.` : '<b>The ball could not be followed in the air.</b> This is a typical flight for the club. Tap Fix the line to match your shot.'}</p>
+      <h2>Look</h2><div class="row" role="group" aria-label="Line colour">${COLOURS.map(([c, n]) => `<button class="sw" data-c="${c}" style="background:${c}" aria-label="${n}" aria-pressed="${T.colour === c}"></button>`).join('')}</div>
+      <div class="row" style="margin-top:14px"><button id="banner" aria-pressed="${T.banner}">${T.banner ? 'Hide' : 'Show'} club and carry</button>${T.banner ? `<label class="grow">Carry, if you know it<input id="carry" maxlength="14" placeholder="for example 120 m" value="${esc(T.carry)}"></label>` : ''}</div>${videoFooter(rec)}`;
+    }
+    const on = (s, f) => { const e = rest.querySelector(s); if (e) e.onclick = f; };
+    if (mode !== 'fix') { wireFooter(rec, P, 'tracer'); $('#v-club').addEventListener('change', () => { rebuild(); draw(); }); }
+    const go = m => { mode = m; draw(); P.paint(); };
+    on('#watch', watch); on('#export', () => exportVideo(rec, P, curve, zero()));
+    on('#fix', () => { P.pause(); go('fix'); P.seek(Math.min(P.v.duration - 0.05, zero() + 1)); });
+    on('#done', () => { save(); go(''); watch(); });
+    on('#undo', () => { T.dir = T.top = T.land = null; T.pace = 1; save(); rebuild(); draw(); });
+    on('#ball', () => { go('ball'); P.seek(Math.max(0, zero() - 1)); }); on('#stop', () => { T.tee = keep; rebuild(); go(''); });
+    if (mode === 'ball') keep ??= T.tee; else keep = null;
+    on('#search', () => search({ at: T.tee }));
+    on('#now', () => search({ at: T.tee, strike: P.frame() }));
+    on('#banner', () => { T.banner = !T.banner; save(); P.paint(); draw(); });
+    const c = rest.querySelector('#carry'); if (c) c.oninput = () => { T.carry = c.value; save(); P.paint(); };
+    rest.querySelectorAll('[data-c]').forEach(b => b.onclick = () => { T.colour = b.dataset.c; save(); P.paint(); draw(); });
+    const pace = rest.querySelector('#pace'); if (pace) pace.oninput = () => { T.pace = 2 ** pace.value; rebuild(); $('#air').textContent = `${curve.air.toFixed(1)} s in the air`; rest.querySelector('#undo').disabled = !handled(); save(); };
+    const sl = rest.querySelector('#slow'); if (sl) sl.onchange = () => { T.slow = +sl.value; save(); rebuild(); draw(); };
+  };
+  let keep = null;
+
+  async function search(opt = {}) {
+    P.pause(); busy = true; draw();
+    const v = P.v, c = document.createElement('canvas'), g = c.getContext('2d', { willReadFrequently: true });
+    // Like seekTo, but listens for the new picture before asking for it, so there is less waiting.
+    const jump = t => new Promise(ok => { let k = setTimeout(ok, 1500); const end = () => { clearTimeout(k); ok(); }; if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(end); v.addEventListener('seeked', () => { clearTimeout(k); k = setTimeout(ok, v.requestVideoFrameCallback ? 140 : 0); }, { once: true }); v.currentTime = t; });
+    const grab = async (n, width, b = { x: 0, y: 0, w: 1, h: 1 }) => {
+      if (!alive()) throw new Error('left');
+      const t = (n + 0.5) / P.fps; if (Math.abs(v.currentTime - t) > 0.0005) await jump(t);
+      const W = Math.round(b.w * width), H = Math.round(b.h * width * asp); if (c.width !== W || c.height !== H) { c.width = W; c.height = H; }
+      g.drawImage(v, b.x * v.videoWidth, b.y * v.videoHeight, b.w * v.videoWidth, b.h * v.videoHeight, 0, 0, W, H);
+      const d = g.getImageData(0, 0, W, H).data, grey = new Uint8Array(W * H); for (let i = 0, j = 0; j < grey.length; i += 4, j++) grey[j] = (d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 8;
+      return { grey, W, H };
     };
     let r = null;
     try {
-      const N = Math.min(Math.round(P.fps * (P.fps > 100 ? 0.6 : 1)), Math.floor(v.duration * P.fps) - T.impact - 2, 75), frames = [];
-      let a = await grey(T.impact), b = await grey(T.impact + 1);
-      for (let i = 1; i <= N; i++) {
-        const n = await grey(T.impact + i + 1);
-        if (!alive()) return;
-        frames.push({ i, spots: movingSpots(a, b, n, W, H) }); a = b; b = n;
-        const bar = box.querySelector('i'); if (bar) bar.style.width = i / N * 100 + '%';
-      }
-      r = findFlight(frames, { x: T.tee.x * W, y: T.tee.y * H }, W, P.fps);
-    } catch (e) { console.error(e); }
+      await stayAwake(true);
+      r = await traceShot(grab, { frames: Math.floor(v.duration * P.fps), fps: P.fps, w: v.videoWidth, h: v.videoHeight, club: rec.club }, { ...opt, say: x => { const i = rest.querySelector('.bar i'); if (i) i.style.width = x * 100 + '%'; } });
+    } catch (e) { if (e.message !== 'left') console.error(e); } finally { stayAwake(false); }
     if (!alive()) return;
-    T.found = r?.points || [];
-    save();
-    if (r) { toast(`Found the ball in ${T.found.length} frames. Now set the landing.`); go(3); P.seek(zero()); }
-    else { toast('The ball could not be found. Mark it by hand, or go straight to the landing.'); go(3); await P.seek(zero()); }
+    busy = false;
+    if (!r) { mode = 'ball'; T.tee = opt.at || keep || null; rebuild(); draw(); toast(opt.at ? 'The ball was not seen leaving. Move to the last frame with the ball on the ground, then try again.' : 'The ball was not found. Please touch it.'); if (opt.at && T.tee) manual(); return; }
+    Object.assign(T, { tee: r.tee, impact: r.impact, found: r.found, cam: r.cam, dir: null, top: null, land: null, pace: 1 }); T.slow = guessSlow({ ...T, fps: P.fps, club: rec.club }); T.saved = true;
+    mode = ''; save(); rebuild(); draw(); await watch();
   }
+  /** The search did not see the ball leave, so the golfer sets the moment. */
+  const manual = () => { const b = rest.querySelector('#search'); rest.querySelector('p').textContent = 'Move to the last frame with the ball on the ground and touch the ball. Then tap the button.'; b.onclick = () => search({ at: T.tee, strike: P.frame() }); };
 
-  /* touch: tee, manual points, landing, dragging handles */
+  /* touch: the ball, and the three points of the line */
   const pos = e => { const r = P.cv.getBoundingClientRect(); return { x: Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)), y: Math.max(0, Math.min(1, (e.clientY - r.top) / r.height)) }; };
-  const rel = p => ({ x: p.x - T.tee.x, y: (p.y - T.tee.y) * asp });
   const magnify = p => {
     loupe.hidden = false; loupe.style.left = p.x < 0.5 ? 'auto' : '10px'; loupe.style.right = p.x < 0.5 ? '10px' : 'auto';
     const g = loupe.getContext('2d'), n = P.v.videoWidth * 0.11;
@@ -679,33 +682,31 @@ async function traceScreen(id, alive) {
     g.drawImage(P.v, p.x * P.v.videoWidth - n / 2, p.y * P.v.videoHeight - n / 2, n, n, 0, 0, 232, 232);
     g.strokeStyle = '#ff5a1f'; g.lineWidth = 3; g.beginPath(); g.arc(116, 116, 22, 0, 7); g.stroke();
   };
+  let next = null;
   const apply = p => {
-    if (drag === 'tee') { T.tee = p; T.impact = P.frame(); T.found = []; T.manual = []; }
-    else if (drag === 'manual') { const t = (P.frame() - T.impact) / P.fps; if (t <= 0) return; T.manual = T.manual.filter(m => Math.abs(m.t - t) > 0.5 / P.fps).concat({ t, ...rel(p) }).sort((a, b) => a.t - b.t); }
-    else if (drag === 'landing') T.landing = { t: T.hang, ...rel(p) };
-    else if (drag === 'top') T.apex = { t: T.apex?.t ?? Math.max(0.05, curve.top.t), ...rel(p) };
-    rebuild();
+    if (drag === 'ball') { T.tee = p; P.paint(); return magnify(p); }
+    const first = !next; next = p; if (first) requestAnimationFrame(() => { const q = next; next = null; T[lastDrag] = { x: q.x - T.tee.x, y: (q.y - T.tee.y) * asp }; rebuild(); });
   };
+  let lastDrag = '';
   P.cv.onpointerdown = e => {
     const p = pos(e);
-    if (step === 1) drag = 'tee';
-    else if (mode === 'manual') { if (P.frame() <= T.impact) return toast('Step forward first, to a frame after impact.'); drag = 'manual'; }
-    else if (step === 3) {
-      const q = rel(p), d = (a) => a ? Math.hypot(a.x - q.x, a.y - q.y) : 9;
-      if (!T.landing) drag = 'landing';
-      else { const dl = d(T.landing), dt = d(curve?.top); if (Math.min(dl, dt) > 0.12) return; drag = dl <= dt ? 'landing' : 'top'; }
+    if (mode === 'ball') drag = 'ball';
+    else if (mode === 'fix' && curve) {
+      const r = P.cv, tee = { x: T.tee.x * r.width, y: T.tee.y * r.height }, near = H.map(([k]) => { const q = shown(curve[k], tee, r.width, r.height); return [k, Math.hypot(q.x - p.x * r.width, q.y - p.y * r.height) / r.width]; }).sort((a, b) => a[1] - b[1])[0];
+      if (near[1] > 0.12) return; drag = lastDrag = near[0];
     } else return;
-    P.pause(); P.cv.setPointerCapture(e.pointerId); apply(p); magnify(p);
+    P.pause(); P.cv.setPointerCapture(e.pointerId); apply(p);
   };
-  P.cv.onpointermove = e => { if (!drag) return; const p = pos(e); apply(p); magnify(p); };
-  P.cv.onpointerup = P.cv.onpointercancel = () => { if (!drag) return; const was = drag; drag = null; loupe.hidden = true; save(); draw(); if (was === 'manual') P.toFrame(P.frame() + 1); };
+  P.cv.onpointermove = e => { if (drag) apply(pos(e)); };
+  P.cv.onpointerup = P.cv.onpointercancel = () => { if (!drag) return; const ball = drag === 'ball'; drag = null; loupe.hidden = true; if (ball) { const b = rest.querySelector('#search'); if (b) b.disabled = false; } else setTimeout(() => { if (mode === 'fix' && alive()) { save(); draw(); } }, 60); };
   rebuild(); draw();
+  if (!T.cam) await search(); else { P.from = Math.max(0, zero() - 1.2); await P.seek(zero()); }
 }
 
 function exportVideo(rec, P, curve, zero) {
-  const v = P.v, s = Math.min(1, 1920 / Math.max(v.videoWidth, v.videoHeight)), W = v.videoWidth * s, H = v.videoHeight * s;
+  const v = P.v, T = rec.trace, s = Math.min(1, 1920 / Math.max(v.videoWidth, v.videoHeight)), W = v.videoWidth * s, H = v.videoHeight * s;
   return recordVideo(P, { name: `golf-shot-${rec.date}`, width: W, height: H, from: Math.max(0, zero - 2), end: zero + (curve?.T || 0) + 1,
-    frame: (g, t, w, h) => { g.drawImage(v, 0, 0, w, h); drawTrace(g, curve, t - zero, { x: rec.trace.tee.x * w, y: rec.trace.tee.y * h }, w, rec.trace.colour); } });
+    frame: (g, t, w, h) => { g.drawImage(v, 0, 0, w, h); drawTrace(g, curve, t - zero, { x: T.tee.x * w, y: T.tee.y * h }, w, T.colour); if (T.banner) drawBanner(g, w, rec.club, T.carry, T.colour); } });
 }
 /** Plays the clip onto a canvas, with drawings on top, and records it on the phone. */
 async function recordVideo(P, { name, width, height, from, end, frame: paint }) {
@@ -727,7 +728,10 @@ async function recordVideo(P, { name, width, height, from, end, frame: paint }) 
     const done = new Promise(r => mr.onstop = r);
     mr.start(500); v.playbackRate = 1; await v.play();
     let over = 0, last = performance.now();
-    await new Promise(ok => { const f = now => { if (v.ended) over += (now - last) / 1000; last = now; const t = shownTime(v, P.fps) + over; frame(t); if (stop || t >= end && (v.ended || t > end + 1)) ok(); else requestAnimationFrame(f); }; requestAnimationFrame(f); });
+    await new Promise(ok => { 
+      // Draw at the moment a new picture appears, with the time of that picture, so the lines never run a frame behind it.
+      let at = null, live = true, drawn = 0; const shot = (now, m) => { if (!live) return; drawn = now; at = m.mediaTime + 0.5 / (P.fps || 30); if (!v.ended) frame(at); v.requestVideoFrameCallback(shot); }; v.requestVideoFrameCallback?.(shot);
+      const f = now => { if (v.ended) over += (now - last) / 1000; last = now; const quiet = v.ended || now - drawn > 200, t = (quiet ? shownTime(v, P.fps) : at) + over; if (quiet) frame(t); if (stop || t >= end && (v.ended || t > end + 1)) { live = false; ok(); } else requestAnimationFrame(f); }; requestAnimationFrame(f); });
     v.pause(); mr.stop(); await done;
     const base = type.split(';')[0];
     if (!stop && chunks.length) file = new File(chunks, `${name}.${base.endsWith('mp4') ? 'mp4' : 'webm'}`, { type: base });
