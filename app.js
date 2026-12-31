@@ -8,7 +8,7 @@ import { HELP, showFigure } from './figure.js';
 import { POSE_CACHE, poseReady, getPose, tracker } from './pose.js';
 import { traceShot, guessSlow, buildCurve, drawTrace, drawBanner } from './tracer.js';
 import { guide } from './guide.js';
-import { puttLive, shotLive, PUTT, LAUNCH, callText } from './puttlive.js';
+import { puttLive, shotLive, PUTT, LAUNCH, HIDDEN, callText } from './puttlive.js';
 import { say } from './voice.js';
 
 /* ---------- helpers ---------- */
@@ -60,7 +60,7 @@ async function load() {
   Object.assign(S.targets, (await get('kv', 'targets'))?.v);
   Object.assign(S.plan, (await get('kv', 'plan'))?.v);
   S.putts = (await all('kv')).filter(r => r.id.startsWith('putts-')).sort((a, b) => b.id.localeCompare(a.id)); Object.assign(S.putt, (await get('kv', 'putt-set'))?.v);
-  S.live = (await all('kv')).filter(r => r.id.startsWith('launch-2')).sort((a, b) => b.id.localeCompare(a.id)); Object.assign(S.launch, (await get('kv', 'launch-set'))?.v);
+  S.live = (await all('kv')).filter(r => r.id.startsWith('launch-2')).sort((a, b) => b.id.localeCompare(a.id)); Object.assign(S.launch, (await get('kv', 'launch-set'))?.v); if (!S.launch.other) S.launch.calls = S.launch.calls.filter(k => !HIDDEN[S.launch.beside ? 'side' : 'behind'].includes(k));
   S.height = (await get('kv', 'height'))?.v || null;
   const m = (await get('kv', 'metro'))?.v;
   if (m && !metro.playing) { metro.bpm = clampBpm(+m.bpm || 72); metro.group = +m.group || 1; metro.volume = m.volume ?? 0.8; S.step = +m.step || 1; S.unit = m.unit || 'bpm'; }
@@ -821,7 +821,7 @@ async function vaultScreen(_, alive) {
 }
 
 /* ---------- putting ---------- */
-const PUTT1 = { speed: 1.8, roll: 2.3, seen: true, line: -1.2, past: 0.3, miss: -0.04 }, SHOT1 = { speed: 47, carry: 128, launch: 18.4, height: 24, dir: 1.5, path: 3.2, face: 1.8 };
+const PUTT1 = { speed: 1.8, roll: 2.3, seen: true, line: -1.2, past: 0.3, miss: -0.04 }, SHOT1 = { speed: 47, carry: 128, launch: 18.4, height: 24, dir: 1.5, path: 3.2, face: 1.8, attack: -3.4, low: 0.06 };
 /** Which numbers are called out, in which order and how. Used by Launch and Putting. */
 const callPart = (u, items, ex, what) => `<h2>Call out after each ${what}</h2><p class="mute">Tap in the order you want to hear them. Two or three is best.</p>
   <div class="calls">${Object.entries(items).map(([k, m]) => `<button data-k="${k}" aria-pressed="${u.calls.includes(k)}"><i>${u.calls.indexOf(k) + 1 || ''}</i>${m.name}</button>`).join('')}</div>
@@ -836,27 +836,29 @@ function callBind(u, items, ex, again) {
 /** The record of today in a list of days, made when needed. */
 const dayRec = (list, start, key) => { const id = `${start}-${today()}`; let r = list.find(x => x.id === id); if (!r) { r = { id, date: today(), [key]: [] }; list.unshift(r); } return r; };
 function launchScreen() {
-  head('Launch'); const u = S.launch, keep = () => put('kv', { id: 'launch-set', v: u }), day = S.live[0], list = day?.shots || [], show = (k, p) => LAUNCH[k].show(p, u)?.replace(/ (m|yd|mph|m\/s)$/, '') || '–';
-  const mean = (a, k) => { const v = a.map(p => p[k]).filter(x => x != null); return v.length ? v.reduce((x, y) => x + y, 0) / v.length : null; }, clubs = [...new Set(list.map(p => p.club))];
+  head('Launch'); const u = S.launch, items = Object.fromEntries(Object.entries(LAUNCH).filter(([k]) => !HIDDEN[u.beside ? 'side' : 'behind'].includes(k))), keep = () => put('kv', { id: 'launch-set', v: u }), day = S.live[0], list = day?.shots || [], show = (k, p) => LAUNCH[k].show(p, u)?.replace(/ (m|yd|mph|m\/s)$/, '') || '–';
+  const mean = (a, k) => { const v = a.map(p => p[k]).filter(x => x != null); return v.length ? v.reduce((x, y) => x + y, 0) / v.length : null; }, clubs = [...new Set(list.map(p => p.club))], cols = u.beside ? [['launch', 'Launch'], ['attack', 'Attack'], ['low', 'Low point']] : [['dir', 'Start'], ['path', 'Path'], ['face', 'Face']];
   main.innerHTML = `<p>Measures each full shot with the camera and calls out the numbers. No video is saved.</p><button class="go big" id="start">Start live shots</button>
   <h2>Where is the phone?</h2><div class="row pick"><button id="behind" aria-pressed="${!u.beside}">Behind the ball</button><button id="beside" aria-pressed="${u.beside}">To the side</button></div>
-  <ol class="steps" style="margin-top:14px">${(u.beside ? ['Lay the phone on its side on a stand, about 3 m from the ball and level with it. It faces you from across the ball.', 'Place the ball near the edge of the picture, with most of the picture on the target side.', 'Gives ball speed, launch angle, height and carry. It can’t give direction, path or face.'] : ['Stand the phone upright, about 2.5 m behind the ball and 1.2 m high, pointing at the target.', 'Ball near the bottom of the picture, with plenty of room above it for the flight.', 'Gives all the numbers. Path and face need about 10 m of visible flight, so they are left out if a net or screen is close.']).map(t => `<li class="on">${t}</li>`).join('')}</ol>
+  <ol class="steps" style="margin-top:14px">${(u.beside ? ['Lay the phone on its side on a stand, about 3 m from the ball and 35 cm high. It faces you from across the ball.', 'Move the phone until the ball is inside the blue box. Target to the right.', 'Gives attack angle, low point, ball speed, launch angle, height and carry.'] : ['Stand the phone upright, about 2.5 m behind the ball and 1.2 m high, pointing at the target.', 'Move the phone until the ball is inside the blue box.', 'Gives start direction, club path, face angle, ball speed, launch angle, height and carry. Path and face need about 10 m of visible flight.']).map(t => `<li class="on">${t}</li>`).join('')}</ol>
   <p class="mute">Use bright light and a white ball. Turn off Low Power Mode. Never put the phone in front of the ball.</p>
-  ${callPart(u, LAUNCH, SHOT1, 'shot')}
+  ${callPart(u, items, SHOT1, 'shot')}
   <div class="g2" style="margin-top:14px"><label>Distance in<select id="long">${options(['m', 'yd'], u.long)}</select></label><label>Speed in<select id="speed">${options(['mph', 'm/s'], u.speed)}</select></label></div>
   ${list.length ? `<h2>${fd(day.date)}</h2><p>${list.length} shot${list.length === 1 ? '' : 's'}. Averages by club:</p>
   <table><thead><tr><th>Club</th><th>Shots</th><th>Carry (${u.long})</th><th>Speed (${u.speed})</th><th>Launch</th></tr></thead><tbody>${clubs.map(c => { const a = list.filter(p => p.club === c), m = { carry: mean(a, 'carry'), speed: mean(a, 'speed'), launch: mean(a, 'launch') }; return `<tr><td>${esc(c)}</td><td>${a.length}</td><td>${show('carry', m)}</td><td>${show('speed', m)}</td><td>${show('launch', m)}</td></tr>`; }).join('')}</tbody></table>
-  <h2>Last shots</h2><table><thead><tr><th>Club</th><th>Carry</th><th>Start</th><th>Path</th><th>Face</th></tr></thead><tbody>${list.slice(-20).reverse().map(p => `<tr><td>${esc(p.club)}</td><td>${show('carry', p)}</td><td>${show('dir', p)}</td><td>${show('path', p)}</td><td>${show('face', p)}</td></tr>`).join('')}</tbody></table>
+  <h2>Last shots, phone ${u.beside ? 'to the side' : 'behind'}</h2><table><thead><tr><th>Club</th><th>Carry</th>${cols.map(([, n]) => `<th>${n}</th>`).join('')}</tr></thead><tbody>${list.filter(p => (p.view === 'side') === u.beside).slice(-20).reverse().map(p => `<tr><td>${esc(p.club)}</td><td>${show('carry', p)}</td>${cols.map(([k]) => `<td>${show(k, p)}</td>`).join('')}</tr>`).join('')}</tbody></table>
   <button class="txt bad" id="clear">Delete this day</button>` : ''}
-  <p class="mute" style="margin-top:20px">All numbers are estimates from one camera. Carry and height use typical spin for the club. Path and face are worked out from the start and the bend of the ball, not from the club. Attack angle can’t be measured live.</p>`;
+  <p class="mute" style="margin-top:20px">All numbers are estimates from one camera. Carry and height use typical spin for the club. Path and face are worked out from the start and the bend of the ball, not from the club. Attack angle and low point come from three or four pictures of the club head, so they are left out when it is not clear.</p>`;
   const again = () => { keep(); const y = scrollY; launchScreen(); scrollTo(0, y); };
   $('#start').onclick = async () => {
     stayAwake(true); let rec = null;
     await shotLive(u, { keep, drop: () => { rec?.shots.pop(); if (rec) put('kv', rec); }, save: p => { rec = dayRec(S.live, 'launch', 'shots'); rec.shots.push(p); put('kv', rec); } });
     stayAwake(false); if (location.hash === '#launch') launchScreen();
   };
-  $('#behind').onclick = () => { u.beside = false; again(); }; $('#beside').onclick = () => { u.beside = true; again(); };
-  callBind(u, LAUNCH, SHOT1, again);
+  // Each position has its own list of call-outs, because it measures different things.
+  const move = side => { if (side !== u.beside) { const was = u.calls; u.beside = side; u.calls = u.other || (side ? ['carry', 'speed', 'attack'] : ['carry', 'speed', 'dir']); u.other = was; } again(); };
+  $('#behind').onclick = () => move(false); $('#beside').onclick = () => move(true);
+  callBind(u, items, SHOT1, again);
   if ($('#clear')) $('#clear').onclick = async e => { if (!confirmTap(e.target, 'Tap again to delete')) return; await del(['kv'], day.id); S.live.shift(); launchScreen(); };
 }
 function puttScreen() {

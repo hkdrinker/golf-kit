@@ -69,5 +69,5 @@ export function puttNote(d) {
 export function launchNote(d) {
   const n = (v, dp = 1) => v == null ? '' : v.toFixed(dp);
   return yaml({ title: `Golf Launch ${nice(d.date)}`, type: 'golf-launch', date: d.date, shots: d.shots.length, tags: '[golf, launch]' })
-    + `\n# Golf Launch ${nice(d.date)}\n\nMeasured live with the phone camera, so treat the numbers as estimates. Saved from Golf Kit on ${stamp()}.\n\n${table(['Shot', 'Club', 'Phone', 'Carry (m)', 'Ball speed (m/s)', 'Launch (°)', 'Height (m)', 'Start (°, minus = left)', 'Path (°)', 'Face (°)'], d.shots.map((p, i) => [i + 1, p.club, p.view, n(p.carry, 0), n(p.speed), n(p.launch), n(p.height, 0), n(p.dir), n(p.path), n(p.face)]))}${foot}`;
+    + `\n# Golf Launch ${nice(d.date)}\n\nMeasured live with the phone camera, so treat the numbers as estimates. Saved from Golf Kit on ${stamp()}.\n\n${table(['Shot', 'Club', 'Phone', 'Carry (m)', 'Ball speed (m/s)', 'Launch (°)', 'Height (m)', 'Start (°, minus = left)', 'Path (°)', 'Face (°)', 'Attack (°, minus = down)', 'Low point (cm, plus = after ball)'], d.shots.map((p, i) => [i + 1, p.club, p.view, n(p.carry, 0), n(p.speed), n(p.launch), n(p.height, 0), n(p.dir), n(p.path), n(p.face), n(p.attack), p.low == null ? '' : n(p.low * 100, 0)]))}${foot}`;
 }

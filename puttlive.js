@@ -18,8 +18,13 @@ export const PUTT = {
 const deg = (v, dp = 1) => Math.abs(v) < 0.25 ? 'straight' : `${Math.abs(v).toFixed(dp)}° ${side(v)}`, turn = (name, key) => ({ name, show: p => p[key] == null ? null : deg(p[key]).replace('straight', '0°'), say: p => p[key] == null ? `${name} not measured` : `${name} ${Math.abs(p[key]) < 0.25 ? 'straight' : `${Math.abs(p[key]).toFixed(1)} ${side(p[key])}`}`, brief: p => p[key] == null ? '' : Math.abs(p[key]) < 0.25 ? 'straight' : `${Math.abs(p[key]).toFixed(1)} ${side(p[key])}` });
 const plain = (name, key, unit, spoken) => ({ name, show: (p, u) => p[key] == null ? null : `${unit(p[key], u)[0]}${unit(p[key], u)[1]}`, say: (p, u) => p[key] == null ? `${name} not measured` : `${name} ${unit(p[key], u)[0]}${spoken || ''}`, brief: (p, u) => p[key] == null ? '' : String(unit(p[key], u)[0]) });
 const far = (v, u) => [Math.round(u.long === 'yd' ? v / 0.9144 : v), ` ${u.long}`], quick = (v, u) => u.speed === 'mph' ? [Math.round(v * 2.237), ' mph'] : [v.toFixed(1), ' m/s'];
+const lowest = (p, u) => small(p.low, { long: u.long === 'yd' ? 'ft' : 'm' });
 /** The same for a full shot. */
-export const LAUNCH = { carry: plain('Carry', 'carry', far), speed: plain('Ball speed', 'speed', quick), launch: plain('Launch angle', 'launch', v => [v.toFixed(1), '°']), height: plain('Height', 'height', far), dir: turn('Start direction', 'dir'), path: turn('Club path', 'path'), face: turn('Face angle', 'face') };
+export const LAUNCH = { carry: plain('Carry', 'carry', far), speed: plain('Ball speed', 'speed', quick), launch: plain('Launch angle', 'launch', v => [v.toFixed(1), '°']), height: plain('Height', 'height', far), dir: turn('Start direction', 'dir'), path: turn('Club path', 'path'), face: turn('Face angle', 'face'),
+  attack: { name: 'Attack angle', show: p => p.attack == null ? null : `${Math.abs(p.attack).toFixed(1)}° ${p.attack < 0 ? 'down' : 'up'}`, say: p => p.attack == null ? 'Attack angle not measured' : `Attack ${Math.abs(p.attack).toFixed(1)} ${p.attack < 0 ? 'down' : 'up'}`, brief: p => p.attack == null ? '' : `${Math.abs(p.attack).toFixed(1)} ${p.attack < 0 ? 'down' : 'up'}` },
+  low: { name: 'Low point', show: (p, u) => p.low == null ? null : `${lowest(p, u).slice(0, 2).join(' ')} ${p.low >= 0 ? 'after' : 'before'}`, say: (p, u) => p.low == null ? 'Low point not measured' : `Low point ${many(lowest(p, u)[0], lowest(p, u)[2])} ${p.low >= 0 ? 'after' : 'before'} the ball`, brief: (p, u) => p.low == null ? '' : `${lowest(p, u)[0]} ${p.low >= 0 ? 'after' : 'before'}` } };
+/** What can't be seen from where the phone stands. */
+export const HIDDEN = { side: ['dir', 'path', 'face'], behind: ['attack', 'low'] };
 export const callText = (p, set, items = PUTT) => set.calls.map(k => items[k]?.[set.brief ? 'brief' : 'say'](p, set)).filter(Boolean).join('. ');
 
 
@@ -30,7 +35,7 @@ const PUTTING = {
 };
 const SHOT = {
   name: 'Launch', items: LAUNCH, clubs: Object.keys(TYPICAL), cut: 1280, small: 4, min: 0.5, max: 1.5, again: 'Tap the end of the club', mark: 'Lay a club on the ground from the ball towards your target. Tap the end furthest from the ball. Take the club away after you tap Start.', low: 0.25, lowText: 'This is low. Higher is better.',
-  first: 'Put a ball down. Lay a club on the ground from the ball towards your target.', unit: () => ['Length of that club (cm)', 0.01, 0, 'Type a club length between 50 and 150 cm.'], go: ['Ready. Hit when you like', 'Practice swings are fine.'], roll: ['Measuring…', 'One moment.'], event: 'shot', ring: 30
+  first: 'Move the phone until the ball is inside the blue box, then tap the ball. Lay a club on the ground from the ball towards your target.', unit: () => ['Length of that club (cm)', 0.01, 0, 'Type a club length between 50 and 150 cm.'], go: ['Ready. Hit when you like', 'Practice swings are fine.'], roll: ['Measuring…', 'One moment.'], event: 'shot', ring: 30
 };
 
 /** Opens the live screen. set: the golfer's choices. save(putt), drop() (take the last putt away), keep() (the choices changed). Resolves when it is closed. */
@@ -44,7 +49,7 @@ export async function puttLive(set, { save, drop, keep }, kit = PUTTING) {
     <div class="gv"><video muted playsinline></video><canvas></canvas></div>
     <label class="ask" hidden><span></span><input inputmode="decimal"></label>${kit.ring ? `<label class="ask club" hidden><span>Club</span><select>${kit.clubs.map(c => `<option${c === set.club ? ' selected' : ''}>${c}</option>`).join('')}</select></label>` : ''}<div class="nums${kit.ring ? ' three' : ''}" hidden></div><div class="gb"><button data-l="no"></button><button class="go" data-l="yes"></button></div>`;
   document.body.append(el);
-  const $ = s => el.querySelector(s), b = k => $(`[data-l=${k}]`), v = $('video'), cv = $('canvas'), g = cv.getContext('2d'), ask = $('.ask'), field = $('.ask input'); let stream, step = 0, ball = null, target = null, fl = null, watch = null, grey = null, W = 0, H = 0, dead = false, note = '', height = null, count = 0, last = null, state = '', moved = 0, used = null, lost = false, aim = null, fps = 0, ring = [], finish;
+  const $ = s => el.querySelector(s), b = k => $(`[data-l=${k}]`), v = $('video'), cv = $('canvas'), g = cv.getContext('2d'), ask = $('.ask'), field = $('.ask input'); let stream, step = 0, ball = null, target = null, fl = null, watch = null, grey = null, W = 0, H = 0, dead = false, note = '', height = null, count = 0, last = null, state = '', moved = 0, used = null, lost = false, aim = null, held = '', fps = 0, ring = [], finish;
   const done = new Promise(r => { finish = r; });
   const turn = e => { if (e.beta == null || !v.videoWidth) return; tilt = [e.beta, e.gamma]; const d = downOf(e.beta, e.gamma, v.videoWidth > v.videoHeight); down = down && step < 4 ? down.map((x, i) => x * 0.9 + d[i] * 0.1) : step < 4 ? d : down; if (step === 4 && used) { const c = d.reduce((a, x, i) => a + x * used[i], 0) / Math.hypot(...used); moved = c < Math.cos(1.5 * Math.PI / 180) ? moved + 1 : 0; if (moved > 30) { watch = null; moved = 0; note = 'The phone moved. '; if (set.voice) say('The phone moved. Please set it up again.'); go(1); } } };
   const close = () => { if (dead) return; dead = true; stream?.getTracks().forEach(t => t.stop()); v.srcObject = null; grey = watch = null; ring.forEach(q => { q.canvas.width = q.canvas.height = 0; }); ring = []; hush(); removeEventListener('deviceorientation', turn); removeEventListener('hashchange', close); document.removeEventListener('visibilitychange', hide); el.remove(); finish(); };
@@ -53,9 +58,16 @@ export async function puttLive(set, { save, drop, keep }, kit = PUTTING) {
 
   /** Where the video is on the screen. */
   const box = () => { const r = $('.gv').getBoundingClientRect(), s = Math.min(r.width / (W || 1), r.height / (H || 1)); return { s, x: (r.width - W * s) / 2, y: (r.height - H * s) / 2, w: r.width, h: r.height }; };
+  /** Full shots: the best place for the ball, worked out from which way is down in the picture. */
+  const spot = () => {
+    if (!kit.ring || !W) return null; const n = down ? Math.hypot(down[0], down[1]) : 0, d = n > 0.3 ? [down[0] / n, down[1] / n] : [0, 1], r = [d[1], -d[0]], wide = Math.abs(r[0]) * W + Math.abs(r[1]) * H, tall = Math.abs(d[0]) * W + Math.abs(d[1]) * H;
+    const [fx, fy] = set.beside ? [0.36, 0.67] : [0.5, 0.83], a = (set.beside ? 0.07 : 0.15) * wide, b = (set.beside ? 0.1 : 0.06) * tall, at = (i, j) => ({ x: W / 2 + r[0] * ((fx - 0.5) * wide + i * a) + d[0] * ((fy - 0.5) * tall + j * b), y: H / 2 + r[1] * ((fx - 0.5) * wide + i * a) + d[1] * ((fy - 0.5) * tall + j * b) });
+    return { box: [at(-1, -1), at(1, -1), at(1, 1), at(-1, 1)], in: p => { const x = p.x - at(0, 0).x, y = p.y - at(0, 0).y; return Math.abs(x * r[0] + y * r[1]) <= a && Math.abs(x * d[0] + y * d[1]) <= b; }, turned: set.beside ? wide > tall : wide < tall };
+  };
   const paint = () => {
     const c = box(), d = Math.min(3, devicePixelRatio || 1); if (cv.width !== Math.round(c.w * d) || cv.height !== Math.round(c.h * d)) { cv.width = Math.round(c.w * d); cv.height = Math.round(c.h * d); } g.setTransform(d, 0, 0, d, 0, 0); g.clearRect(0, 0, c.w, c.h); if (!W) return;
     const P = p => [c.x + p.x * c.s, c.y + p.y * c.s], circle = (p, r, col) => { g.strokeStyle = col; g.lineWidth = 3; g.beginPath(); g.arc(...P(p), Math.max(9, r * c.s + 4), 0, 7); g.stroke(); }; g.shadowColor = '#000'; g.shadowBlur = 4;
+    const best = step === 1 && spot(); if (best) { g.strokeStyle = '#3b9dff'; g.lineWidth = 4; g.beginPath(); best.box.forEach((p, i) => g[i ? 'lineTo' : 'moveTo'](...P(p))); g.closePath(); g.stroke(); }
     if (ball && target) { g.strokeStyle = '#ffffffb0'; g.setLineDash([8, 7]); g.lineWidth = 2; g.beginPath(); g.moveTo(...P(ball)); g.lineTo(...P(target)); g.stroke(); g.setLineDash([]); }
     if (last?.way && fl) { g.strokeStyle = '#ff5a1f'; g.lineWidth = 4; g.beginPath(); last.way.forEach((q, i) => { const p = fl.to(q); if (p) g[i ? 'lineTo' : 'moveTo'](...P(p)); }); g.stroke(); }
     if (aim && ball) { g.strokeStyle = '#5fd38d'; g.lineWidth = 2; g.beginPath(); g.moveTo(...P(ball)); g.lineTo(...P(aim)); g.stroke(); circle(aim, 12, '#5fd38d'); }
@@ -63,7 +75,8 @@ export async function puttLive(set, { save, drop, keep }, kit = PUTTING) {
     if (ball) circle(ball, ball.r || 12, state === 'ready' && step === 4 ? '#5fd38d' : '#ffe14a'); if (target) { circle(target, 10, '#fff'); }
   };
   const text = () => {
-    const r = { 1: ['Tap the ball', `${note}${kit.first}`, 'Next', ''], 2: [kit.again, `${note}${kit.mark}`, 'Next', 'Ball again'], 3: [down || height ? 'Is this about right?' : 'How high is the phone?', note, 'Yes, start', 'Set up again'], 4: [{ place: lost ? 'Not measured. Try again' : 'Put a ball down', ready: kit.go[0], rolling: kit.roll[0] }[state] || 'Put a ball down', { place: `${last?.dim ? 'It is dark for the camera, so speed is less exact. ' : ''}Put it inside the ring and step away for a moment.`, ready: kit.go[1], rolling: kit.roll[1] }[state] || '', 'Finish', 'Delete last'] }[step] || ['Starting the camera…', 'Tap Allow when iPhone asks.', 'Next', ''];
+    const way = step === 1 && kit.ring && down && spot(), hold = !way || way.turned ? '' : set.beside ? 'Turn the phone on its side. ' : 'Hold the phone upright. '; held = hold;
+    const r = { 1: ['Tap the ball', `${hold}${note}${kit.first}`, 'Next', ''], 2: [kit.again, `${note}${kit.mark}`, 'Next', 'Ball again'], 3: [down || height ? 'Is this about right?' : 'How high is the phone?', note, 'Yes, start', 'Set up again'], 4: [{ place: lost ? 'Not measured. Try again' : 'Put a ball down', ready: kit.go[0], rolling: kit.roll[0] }[state] || 'Put a ball down', { place: `${last?.dim ? 'It is dark for the camera, so speed is less exact. ' : ''}Put it inside the ring and step away for a moment.`, ready: kit.go[1], rolling: kit.roll[1] }[state] || '', 'Finish', 'Delete last'] }[step] || ['Starting the camera…', 'Tap Allow when iPhone asks.', 'Next', ''];
     $('h2').textContent = r[0]; $('p').textContent = r[1]; b('yes').textContent = r[2]; b('no').textContent = r[3]; b('no').hidden = !r[3]; b('no').disabled = step === 4 && !last; b('back').disabled = step < 2 || step === 4; b('yes').disabled = !step || step === 1 && !ball || step === 2 && !target;
     [...$('.gp').children].forEach((e, i) => { e.className = i + 1 < step || step === 4 ? 'on' : i + 1 === step ? 'now' : ''; }); if (step === 4 && kit.ring && fps && fps < 50) $('p').textContent = `The camera gives only ${Math.round(fps)} pictures a second. Turn off Low Power Mode and use more light.`; if ($('.club')) $('.club').hidden = step !== 4;
     $('.nums').hidden = step !== 4; ask.hidden = step !== 2 && step !== 3;
@@ -71,7 +84,7 @@ export async function puttLive(set, { save, drop, keep }, kit = PUTTING) {
   const go = s => {
     step = s; if (s === 1) { ball = target = fl = last = aim = null; } if (s === 2) target = null;
     if (s === 2) { const [label, one, dp] = kit.unit(set); $('.ask span').textContent = label; field.value = +(set.dist / one).toFixed(dp); }
-    if (s === 3) { $('.ask span').textContent = 'Phone height above the floor (cm)'; field.value = fl ? Math.round(fl.height * 100) : ''; note = !fl ? 'Measure from the floor to the camera and type it below.' : `The app thinks the phone is ${Math.round(fl.height * 100)} cm above the floor. If that is wrong, type the real height below. ${fl.height < kit.low ? kit.lowText : ''}`; if (kit.ring && !set.beside) note += ' Then tap your real target far away, if you can see it.'; }
+    if (s === 3) { $('.ask span').textContent = 'Phone height above the floor (cm)'; field.value = fl ? Math.round(fl.height * 100) : ''; note = !fl ? 'Measure from the floor to the camera and type it below.' : `The app thinks the phone is ${Math.round(fl.height * 100)} cm above the floor. If that is wrong, type the real height below. ${fl.height < kit.low ? kit.lowText : ''}`; if (kit.ring && fl) { const m = Math.hypot(...fl.start); note = `The app thinks the phone is ${Math.round(fl.height * 100)} cm high and ${m.toFixed(1)} m from the ball. If the height is wrong, type the real one below. ${m < 1.8 ? 'Move the phone further away for better numbers. ' : m > 4 ? 'Move the phone closer for better numbers. ' : ''}`; } if (kit.ring && !set.beside) note += ' Then tap your real target far away, if you can see it.'; }
     if (s === 4) { state = 'place'; count = 0; last = null; nums(); used = tilt && downOf(...tilt, W > H); watch = kit.ring ? shots() : new PuttWatch({ w: W, h: H, floor: fl, ball }, event); if (set.voice) say(set.ready ? 'Put a ball down' : ' '); }
     text(); note = ''; paint();
   };
@@ -99,7 +112,7 @@ export async function puttLive(set, { save, drop, keep }, kit = PUTTING) {
   cv.onclick = e => {
     const far = step === 3 && kit.ring && !set.beside; if (step !== 1 && step !== 2 && !far || !grey) return; const r = cv.getBoundingClientRect(), c = box(), p = { x: (e.clientX - r.left - c.x) / c.s, y: (e.clientY - r.top - c.y) / c.s }; if (p.x < 0 || p.y < 0 || p.x > W || p.y > H) return;
     if (far) { if (fl && Math.abs(fl.angle(p)) < 25) aim = p; return paint(); }
-    if (step === 1) { let best = null; for (let q = 3; q < W * 0.07; q *= 1.25) { const f = findBall(grey, W, H, p.x, p.y, q, Math.min(6, 26 / c.s / q)); if (f && (!best || f.light > best.light * 1.04)) best = { ...f, r: q }; } if (!best) { note = 'The ball does not stand out there. Try more light or a darker floor, then tap again. '; ball = null; } else ball = best; }
+    if (step === 1) { let best = null; for (let q = 3; q < W * 0.07; q *= 1.25) { const f = findBall(grey, W, H, p.x, p.y, q, Math.min(6, 26 / c.s / q)); if (f && (!best || f.light > best.light * 1.04)) best = { ...f, r: q }; } if (!best) { note = 'The ball does not stand out there. Try more light or a darker floor, then tap again. '; ball = null; } else { ball = best; const s = spot(); if (s && !s.in(ball)) note = 'The ball is outside the blue box. You can go on, but the numbers are better inside it. '; } }
     else target = p; text(); note = ''; paint();
   };
   b('back').onclick = () => go(step - 1);
@@ -134,6 +147,7 @@ export async function puttLive(set, { save, drop, keep }, kit = PUTTING) {
       const n = m.presentedFrames; if (!beat || n < beat.n || now - beat.now > 6000) beat = beat && n > beat.n && now - beat.now > 6000 && n - beat.n > 30 ? { n, now, per: (now - beat.now) / (n - beat.n) } : { n, now, per: beat?.per }; const per = n - beat.n > 30 ? (now - beat.now) / (n - beat.n) : beat.per || 1000 / 60;
       const at = m.captureTime ?? (count2 += Math.max(1, n - seenN) * per); seenN = n; fps = 1000 / per; if (step === 4 && watch) { const slot = turn2++ % kit.ring; ring[slot].drawImage(v, 0, 0, W, H); watch.feed(slot, at / 1000); return; }
     }
+    if (kit.ring && step === 1 && !(turn2++ % 12)) { const s = down && spot(), hold = !s || s.turned ? '' : 'x'; if (!!hold !== !!held) text(); paint(); }
     if (step === 3) return; q.drawImage(v, 0, 0, W, H); const d = q.getImageData(0, 0, W, H).data; for (let i = 0, j = 0; j < grey.length; i += 4, j++) grey[j] = (d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 8;
     let t = (m.captureTime ?? now) / 1000; if (t <= clock) t = clock + 0.001; clock = t; watch?.feed(grey, t);
   };
