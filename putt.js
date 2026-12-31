@@ -20,7 +20,9 @@ export function floor({ w, h, ball, target, dist, down, lens = 0.78 }) {
   const f = lens * Math.max(w, h), ray = p => { const r = [p.x - w / 2, p.y - h / 2, f], t = dot(r, down); return t > f * 0.02 ? r.map(v => v / t) : null; }, B = ray(ball), T = ray(target); if (!B || !T) return null;
   const line = T.map((v, i) => v - B[i]), height = dist / len(line), along = line.map(v => v / len(line)), right = cross(down, along);
   return {
-    height, dist,
+    height, dist, f, along, right, up: down.map(v => -v / len(down)), start: B.map(v => v * height),
+    /** Degrees to the right of the line from ball to mark, for something far away. */
+    angle(p) { const r = [p.x - w / 2, p.y - h / 2, f]; return Math.atan2(dot(r, right), dot(r, along)) * 180 / Math.PI; },
     from(p) { const r = ray(p); if (!r) return null; const d = r.map((v, i) => (v - B[i]) * height); return { x: dot(d, right), y: dot(d, along) }; },
     to(q) { const P = B.map((v, i) => v * height + right[i] * q.x + along[i] * q.y); return P[2] > 0.05 ? { x: P[0] / P[2] * f + w / 2, y: P[1] / P[2] * f + h / 2, r: f * BALL / 2 / P[2] } : null; }
   };

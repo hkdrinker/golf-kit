@@ -1,6 +1,6 @@
 import { METRICS, readPdf, stats, shotCount } from './trackman.js';
 import { DEFAULT_TARGETS, FIXES, analyse, buildPlan, kind, targetFor } from './coach.js';
-import { nameFor, sessionNote, roundNote, videoNote, puttNote } from './vault.js';
+import { nameFor, sessionNote, roundNote, videoNote, puttNote, launchNote } from './vault.js';
 import { metro, start as metroStart, stop as metroStop, setVolume, clampBpm, MIN, MAX } from './metronome.js';
 import { APP, ANALYSIS, ANGLES, LEVEL, PHASES, findPhases, closeUp, analyseSwing, checkText, valueText, drawBody, drawPanel, PANEL, drawReport, steady, handAt, clubSeen } from './swing.js';
 import { findStrike, followClub } from './club.js';
@@ -8,7 +8,7 @@ import { HELP, showFigure } from './figure.js';
 import { POSE_CACHE, poseReady, getPose, tracker } from './pose.js';
 import { traceShot, guessSlow, buildCurve, drawTrace, drawBanner } from './tracer.js';
 import { guide } from './guide.js';
-import { puttLive, PUTT, callText } from './puttlive.js';
+import { puttLive, shotLive, PUTT, LAUNCH, callText } from './puttlive.js';
 import { say } from './voice.js';
 
 /* ---------- helpers ---------- */
@@ -52,7 +52,7 @@ const get = (s, id) => tx([s], 'readonly', t => t.objectStore(s).get(id));
 const put = (s, v) => tx([s], 'readwrite', t => t.objectStore(s).put(v));
 const del = (stores, id) => tx(stores, 'readwrite', t => { stores.forEach(s => t.objectStore(s).delete(id)); });
 
-const S = { sessions: [], videos: [], rounds: [], putts: [], putt: { calls: ['roll', 'line'], voice: true, ready: true, brief: false, long: 'm', speed: 'm/s', dist: 2 }, targets: { ...DEFAULT_TARGETS }, plan: { type: 'sim', focus: '' } };
+const S = { sessions: [], videos: [], rounds: [], putts: [], putt: { calls: ['roll', 'line'], voice: true, ready: true, brief: false, long: 'm', speed: 'm/s', dist: 2 }, live: [], launch: { calls: ['carry', 'speed', 'dir'], voice: true, ready: true, brief: false, long: 'm', speed: 'mph', dist: 0.94, club: '7i', beside: false }, targets: { ...DEFAULT_TARGETS }, plan: { type: 'sim', focus: '' } };
 async function load() {
   [S.sessions, S.videos, S.rounds] = await Promise.all([all('sessions'), all('videos'), all('rounds')]);
   const byDate = (a, b) => (b.date + b.id).localeCompare(a.date + a.id);
@@ -60,6 +60,7 @@ async function load() {
   Object.assign(S.targets, (await get('kv', 'targets'))?.v);
   Object.assign(S.plan, (await get('kv', 'plan'))?.v);
   S.putts = (await all('kv')).filter(r => r.id.startsWith('putts-')).sort((a, b) => b.id.localeCompare(a.id)); Object.assign(S.putt, (await get('kv', 'putt-set'))?.v);
+  S.live = (await all('kv')).filter(r => r.id.startsWith('launch-2')).sort((a, b) => b.id.localeCompare(a.id)); Object.assign(S.launch, (await get('kv', 'launch-set'))?.v);
   S.height = (await get('kv', 'height'))?.v || null;
   const m = (await get('kv', 'metro'))?.v;
   if (m && !metro.playing) { metro.bpm = clampBpm(+m.bpm || 72); metro.group = +m.group || 1; metro.volume = m.volume ?? 0.8; S.step = +m.step || 1; S.unit = m.unit || 'bpm'; }
@@ -68,7 +69,7 @@ const issuesNow = () => analyse(S.sessions[0], S.targets);
 const hasDriver = () => S.sessions.some(s => s.clubs.some(c => kind(c.club) === 'driver'));
 
 /* ---------- screens ---------- */
-const TABS = [['plan', 'Plan'], ['shots', 'Shots'], ['swings', 'Swings'], ['tracer', 'Tracer'], ['putt', 'Putting'], ['tempo', 'Tempo']];
+const TABS = [['plan', 'Plan'], ['shots', 'Shots'], ['swings', 'Swings'], ['tracer', 'Tracer'], ['launch', 'Launch'], ['putt', 'Putting'], ['tempo', 'Tempo']];
 let leave = null, turn = 0;
 async function route() {
   const me = ++turn;
@@ -76,7 +77,7 @@ async function route() {
   const [name, id] = (location.hash.slice(1) || 'plan').split('/');
   const tab = { video: 'swings', trace: 'tracer', session: 'shots', manual: 'shots', vault: 'shots' }[name] || name;
   $('#nav').innerHTML = TABS.map(([k, n]) => `<a href="#${k}"${k === tab ? ' aria-current="page"' : ''}>${n}</a>`).join('');
-  const screens = { plan: planScreen, shots: shotsScreen, session: sessionScreen, manual: manualScreen, swings: () => libraryScreen('swing'), tracer: () => libraryScreen('shot'), video: videoScreen, trace: traceScreen, settings: settingsScreen, vault: vaultScreen, tempo: tempoScreen, putt: puttScreen };
+  const screens = { plan: planScreen, shots: shotsScreen, session: sessionScreen, manual: manualScreen, swings: () => libraryScreen('swing'), tracer: () => libraryScreen('shot'), video: videoScreen, trace: traceScreen, settings: settingsScreen, vault: vaultScreen, tempo: tempoScreen, putt: puttScreen, launch: launchScreen };
   await (screens[name] || planScreen)(id, () => me === turn);
   if (me === turn) scrollTo(0, 0);
 }
@@ -778,7 +779,7 @@ async function recordVideo(P, { name, width, height, from, end, frame: paint }) 
 const VAULT_FOLDER = 'Your vault > Golf > App Sync';
 // What a record looked like when it was last saved, so later edits show up as new.
 const print = r => { const { vaultName, vaultPrint, vaultVideo, thumb, fps, pose, stills, ...rest } = r; return JSON.stringify(rest); };
-const records = () => [...S.sessions.map(r => ({ r, store: 'sessions', type: 'session' })), ...S.rounds.map(r => ({ r, store: 'rounds', type: 'round' })), ...S.videos.map(r => ({ r, store: 'videos', type: 'video' })), ...S.putts.filter(r => r.putts.length).map(r => ({ r, store: 'kv', type: 'putts' }))];
+const records = () => [...S.sessions.map(r => ({ r, store: 'sessions', type: 'session' })), ...S.rounds.map(r => ({ r, store: 'rounds', type: 'round' })), ...S.videos.map(r => ({ r, store: 'videos', type: 'video' })), ...S.putts.filter(r => r.putts.length).map(r => ({ r, store: 'kv', type: 'putts' })), ...S.live.filter(r => r.shots.length).map(r => ({ r, store: 'kv', type: 'launch' }))];
 const unsaved = () => records().filter(x => x.r.vaultPrint !== print(x.r));
 async function vaultScreen(_, alive) {
   head('Save to vault', 'shots');
@@ -789,7 +790,7 @@ async function vaultScreen(_, alive) {
   for (const v of S.videos) { const f = await get('files', v.id); if (f) files.set(v.id, f); }
   if (!alive()) return;
   const ext = v => (files.get(v.id)?.name.match(/\.(mov|mp4|m4v|webm)$/i)?.[0] || '.mov').toLowerCase();
-  const text = ({ r, type }) => type === 'session' ? sessionNote(r, S.targets) : type === 'round' ? roundNote(r, ROUND) : type === 'putts' ? puttNote(r) : videoNote(r, r.vaultName + ext(r), r.pose ? analyseSwing(r, S.height, issuesNow()) : null);
+  const text = ({ r, type }) => type === 'session' ? sessionNote(r, S.targets) : type === 'round' ? roundNote(r, ROUND) : type === 'putts' ? puttNote(r) : type === 'launch' ? launchNote(r) : videoNote(r, r.vaultName + ext(r), r.pose ? analyseSwing(r, S.height, issuesNow()) : null);
   const count = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
   const mb = v => (files.get(v.id)?.blob.size || 0) / 1e6;
   main.innerHTML = `<p>Nothing is sent until you tap a button here. You need internet for this step.</p>
@@ -820,16 +821,51 @@ async function vaultScreen(_, alive) {
 }
 
 /* ---------- putting ---------- */
+const PUTT1 = { speed: 1.8, roll: 2.3, seen: true, line: -1.2, past: 0.3, miss: -0.04 }, SHOT1 = { speed: 47, carry: 128, launch: 18.4, height: 24, dir: 1.5, path: 3.2, face: 1.8 };
+/** Which numbers are called out, in which order and how. Used by Launch and Putting. */
+const callPart = (u, items, ex, what) => `<h2>Call out after each ${what}</h2><p class="mute">Tap in the order you want to hear them. Two or three is best.</p>
+  <div class="calls">${Object.entries(items).map(([k, m]) => `<button data-k="${k}" aria-pressed="${u.calls.includes(k)}"><i>${u.calls.indexOf(k) + 1 || ''}</i>${m.name}</button>`).join('')}</div>
+  <p class="mute" style="margin-top:10px">You will hear: “${esc(callText(ex, u, items)) || 'nothing'}”</p>
+  <div class="row"><button id="try">Hear it</button><button id="voice" aria-pressed="${u.voice}">Voice ${u.voice ? 'on' : 'off'}</button><button id="brief" aria-pressed="${u.brief}">${u.brief ? 'Short' : 'Full'} style</button><button id="ready" aria-pressed="${u.ready}">Say “Ready” ${u.ready ? 'on' : 'off'}</button></div>`;
+function callBind(u, items, ex, again) {
+  main.querySelectorAll('[data-k]').forEach(b => b.onclick = () => { const k = b.dataset.k; u.calls = u.calls.includes(k) ? u.calls.filter(x => x !== k) : [...u.calls, k]; again(); });
+  for (const k of ['voice', 'brief', 'ready']) $(`#${k}`).onclick = () => { u[k] = !u[k]; again(); };
+  for (const k of ['long', 'speed']) $(`#${k}`).onchange = e => { u[k] = e.target.value; again(); };
+  $('#try').onclick = () => say(callText(ex, u, items) || 'Nothing chosen');
+}
+/** The record of today in a list of days, made when needed. */
+const dayRec = (list, start, key) => { const id = `${start}-${today()}`; let r = list.find(x => x.id === id); if (!r) { r = { id, date: today(), [key]: [] }; list.unshift(r); } return r; };
+function launchScreen() {
+  head('Launch'); const u = S.launch, keep = () => put('kv', { id: 'launch-set', v: u }), day = S.live[0], list = day?.shots || [], show = (k, p) => LAUNCH[k].show(p, u)?.replace(/ (m|yd|mph|m\/s)$/, '') || '–';
+  const mean = (a, k) => { const v = a.map(p => p[k]).filter(x => x != null); return v.length ? v.reduce((x, y) => x + y, 0) / v.length : null; }, clubs = [...new Set(list.map(p => p.club))];
+  main.innerHTML = `<p>Measures each full shot with the camera and calls out the numbers. No video is saved.</p><button class="go big" id="start">Start live shots</button>
+  <h2>Where is the phone?</h2><div class="row pick"><button id="behind" aria-pressed="${!u.beside}">Behind the ball</button><button id="beside" aria-pressed="${u.beside}">To the side</button></div>
+  <ol class="steps" style="margin-top:14px">${(u.beside ? ['Lay the phone on its side on a stand, about 3 m from the ball and level with it. It faces you from across the ball.', 'Place the ball near the edge of the picture, with most of the picture on the target side.', 'Gives ball speed, launch angle, height and carry. It can’t give direction, path or face.'] : ['Stand the phone upright, about 2.5 m behind the ball and 1.2 m high, pointing at the target.', 'Ball near the bottom of the picture, with plenty of room above it for the flight.', 'Gives all the numbers. Path and face need about 10 m of visible flight, so they are left out if a net or screen is close.']).map(t => `<li class="on">${t}</li>`).join('')}</ol>
+  <p class="mute">Use bright light and a white ball. Turn off Low Power Mode. Never put the phone in front of the ball.</p>
+  ${callPart(u, LAUNCH, SHOT1, 'shot')}
+  <div class="g2" style="margin-top:14px"><label>Distance in<select id="long">${options(['m', 'yd'], u.long)}</select></label><label>Speed in<select id="speed">${options(['mph', 'm/s'], u.speed)}</select></label></div>
+  ${list.length ? `<h2>${fd(day.date)}</h2><p>${list.length} shot${list.length === 1 ? '' : 's'}. Averages by club:</p>
+  <table><thead><tr><th>Club</th><th>Shots</th><th>Carry (${u.long})</th><th>Speed (${u.speed})</th><th>Launch</th></tr></thead><tbody>${clubs.map(c => { const a = list.filter(p => p.club === c), m = { carry: mean(a, 'carry'), speed: mean(a, 'speed'), launch: mean(a, 'launch') }; return `<tr><td>${esc(c)}</td><td>${a.length}</td><td>${show('carry', m)}</td><td>${show('speed', m)}</td><td>${show('launch', m)}</td></tr>`; }).join('')}</tbody></table>
+  <h2>Last shots</h2><table><thead><tr><th>Club</th><th>Carry</th><th>Start</th><th>Path</th><th>Face</th></tr></thead><tbody>${list.slice(-20).reverse().map(p => `<tr><td>${esc(p.club)}</td><td>${show('carry', p)}</td><td>${show('dir', p)}</td><td>${show('path', p)}</td><td>${show('face', p)}</td></tr>`).join('')}</tbody></table>
+  <button class="txt bad" id="clear">Delete this day</button>` : ''}
+  <p class="mute" style="margin-top:20px">All numbers are estimates from one camera. Carry and height use typical spin for the club. Path and face are worked out from the start and the bend of the ball, not from the club. Attack angle can’t be measured live.</p>`;
+  const again = () => { keep(); const y = scrollY; launchScreen(); scrollTo(0, y); };
+  $('#start').onclick = async () => {
+    stayAwake(true); let rec = null;
+    await shotLive(u, { keep, drop: () => { rec?.shots.pop(); if (rec) put('kv', rec); }, save: p => { rec = dayRec(S.live, 'launch', 'shots'); rec.shots.push(p); put('kv', rec); } });
+    stayAwake(false); if (location.hash === '#launch') launchScreen();
+  };
+  $('#behind').onclick = () => { u.beside = false; again(); }; $('#beside').onclick = () => { u.beside = true; again(); };
+  callBind(u, LAUNCH, SHOT1, again);
+  if ($('#clear')) $('#clear').onclick = async e => { if (!confirmTap(e.target, 'Tap again to delete')) return; await del(['kv'], day.id); S.live.shift(); launchScreen(); };
+}
 function puttScreen() {
   head('Putting'); const u = S.putt, keep = () => put('kv', { id: 'putt-set', v: u }), mean = a => a.length ? a.reduce((x, y) => x + y, 0) / a.length : null;
   const day = S.putts[0], list = day?.putts || [], avg = f => mean(list.map(f).filter(v => v != null)), spread = f => { const v = list.map(f).filter(x => x != null), m = mean(v); return v.length > 2 ? Math.sqrt(v.reduce((a, x) => a + (x - m) ** 2, 0) / (v.length - 1)) : null; };
   const off = avg(p => Math.abs(p.line)), sp = spread(p => p.roll), len = v => u.long === 'ft' ? `${(v / 0.3048).toFixed(1)} ft` : `${Math.round(v * 100)} cm`;
   main.innerHTML = `<p>Measures each putt with the camera and calls out the numbers. No video is saved.</p><button class="go big" id="start">Start live putting</button>
   <h2>Set up</h2><ol class="steps"><li class="on">Put the phone on a stand, 50 cm or higher. A chair or table is fine.</li><li class="on">Place it behind the ball or to the side. Ball and target must both be in the picture.</li><li class="on">Use a white ball on a darker floor, in good light.</li></ol>
-  <h2>Call out after each putt</h2><p class="mute">Tap in the order you want to hear them. Two or three is best.</p>
-  <div class="calls">${Object.entries(PUTT).map(([k, m]) => `<button data-k="${k}" aria-pressed="${u.calls.includes(k)}"><i>${u.calls.indexOf(k) + 1 || ''}</i>${m.name}</button>`).join('')}</div>
-  <p class="mute" style="margin-top:10px">You will hear: “${esc(callText({ speed: 1.8, roll: 2.3, seen: true, line: -1.2, past: 0.3, miss: -0.04 }, u)) || 'nothing'}”</p>
-  <div class="row"><button id="try">Hear it</button><button id="voice" aria-pressed="${u.voice}">Voice ${u.voice ? 'on' : 'off'}</button><button id="brief" aria-pressed="${u.brief}">${u.brief ? 'Short' : 'Full'} style</button><button id="ready" aria-pressed="${u.ready}">Say “Ready” ${u.ready ? 'on' : 'off'}</button></div>
+  ${callPart(u, PUTT, PUTT1, 'putt')}
   <div class="g2" style="margin-top:14px"><label>Distance in<select id="long">${options(['m', 'ft'], u.long)}</select></label><label>Speed in<select id="speed">${options(['m/s', 'mph'], u.speed)}</select></label></div>
   ${day && list.length ? `<h2>${fd(day.date)}</h2><p>${list.length} putt${list.length === 1 ? '' : 's'}. On average ${off.toFixed(1)}° off line.${sp != null ? ` Roll distance varies by about ±${len(sp)}.` : ''}</p>
   <table><thead><tr><th>Target</th><th>Speed</th><th>Roll</th><th>Start line</th></tr></thead><tbody>${list.slice(-20).reverse().map(p => `<tr><td>${u.long === 'ft' ? `${(p.target / 0.3048).toFixed(1)} ft` : `${p.target} m`}</td><td>${PUTT.speed.show(p, u)}</td><td>${PUTT.roll.show(p, u) || '–'}</td><td>${PUTT.line.show(p, u)}</td></tr>`).join('')}</tbody></table>
@@ -838,13 +874,10 @@ function puttScreen() {
   const again = () => { keep(); const y = scrollY; puttScreen(); scrollTo(0, y); };
   $('#start').onclick = async () => {
     stayAwake(true); let rec = null;
-    await puttLive(u, { keep, drop: () => { rec?.putts.pop(); if (rec) put('kv', rec); }, save: p => { const id = `putts-${today()}`; rec = S.putts.find(r => r.id === id); if (!rec) { rec = { id, date: today(), putts: [] }; S.putts.unshift(rec); } rec.putts.push(p); put('kv', rec); } });
+    await puttLive(u, { keep, drop: () => { rec?.putts.pop(); if (rec) put('kv', rec); }, save: p => { rec = dayRec(S.putts, 'putts', 'putts'); rec.putts.push(p); put('kv', rec); } });
     stayAwake(false); if (location.hash === '#putt') puttScreen();
   };
-  main.querySelectorAll('[data-k]').forEach(b => b.onclick = () => { const k = b.dataset.k; u.calls = u.calls.includes(k) ? u.calls.filter(x => x !== k) : [...u.calls, k]; again(); });
-  for (const k of ['voice', 'brief', 'ready']) $(`#${k}`).onclick = () => { u[k] = !u[k]; again(); };
-  for (const k of ['long', 'speed']) $(`#${k}`).onchange = e => { u[k] = e.target.value; again(); };
-  $('#try').onclick = () => say(callText({ speed: 1.8, roll: 2.3, seen: true, line: -1.2, past: 0.3, miss: -0.04 }, u) || 'Nothing chosen');
+  callBind(u, PUTT, PUTT1, again);
   if ($('#clear')) $('#clear').onclick = async e => { if (!confirmTap(e.target, 'Tap again to delete')) return; await del(['kv'], day.id); S.putts.shift(); puttScreen(); };
 }
 

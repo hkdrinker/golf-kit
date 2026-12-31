@@ -2,11 +2,11 @@
 // Screen positions are relative to the ball on the ground and in picture widths. t is video time in seconds after the strike.
 
 /** Typical ball speed (m/s), launch angle (degrees) and spin (rad/s) of an amateur. Only a starting point: the tracked ball decides where it is seen. */
-const TYPICAL = { Driver: [60, 13, 300], '3W': [56, 13, 390], '5W': [54, 14, 440], '5H': [52, 15, 470], '5i': [50, 16, 540], '6i': [48, 17.5, 600], '7i': [46, 19.5, 660], '8i': [43, 21.5, 730], '9i': [40, 24, 800], PW: [37, 27, 860], '56W': [32, 31, 920], '60W': [29, 34, 940] };
+export const TYPICAL = { Driver: [60, 13, 300], '3W': [56, 13, 390], '5W': [54, 14, 440], '5H': [52, 15, 470], '5i': [50, 16, 540], '6i': [48, 17.5, 600], '7i': [46, 19.5, 660], '8i': [43, 21.5, 730], '9i': [40, 24, 800], PW: [37, 27, 860], '56W': [32, 31, 920], '60W': [29, 34, 940] };
 const STEP = 0.02;
 
-/** Flight of a golf ball with drag and lift: positions every STEP seconds, in metres [forward, up, right], until it is back on the ground. */
-function fly(v, launch, side, curve, spin) {
+/** Flight of a golf ball with drag and lift: positions every STEP seconds (0.02 unless given), in metres [forward, up, right], until it is back on the ground. */
+export function fly(v, launch, side, curve, spin, STEP = 0.02) {
   const c = Math.cos(launch), p = [0, 0, 0], V = [v * c * Math.cos(side), v * Math.sin(launch), v * c * Math.sin(side)], out = [[0, 0, 0]];
   for (let n = 0; n < 700; n++) {
     const s = Math.hypot(...V), S = 0.02135 * spin / s, k = 0.01871 * s, cd = 0.23 + 0.35 * S, cl = Math.min(0.32, 0.75 * S ** 0.6), h = Math.hypot(V[0], V[2]) || 1;
