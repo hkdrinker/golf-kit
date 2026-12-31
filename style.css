@@ -23,7 +23,7 @@ label.btn{color:var(--ink);font-size:16px;cursor:pointer;position:relative}label
 label.btn:focus-within{outline:3px solid var(--dot);outline-offset:2px}
 .g2{display:grid;grid-template-columns:1fr 1fr;gap:12px}.g3{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
 #nav{position:fixed;inset:auto 0 0;display:flex;background:#fff;border-top:1px solid var(--rule);padding-bottom:env(safe-area-inset-bottom);z-index:5}
-#nav a{flex:1;text-align:center;text-decoration:none;color:var(--mute);font-weight:600;font-size:16px;padding:18px 2px 16px;border-top:3px solid transparent;margin-top:-1px}
+#nav a{flex:1;text-align:center;text-decoration:none;color:var(--mute);font-weight:600;font-size:15px;padding:18px 0 16px;letter-spacing:-.01em;border-top:3px solid transparent;margin-top:-1px}
 #nav a[aria-current]{color:var(--ink);border-color:var(--trace)}
 #toast{position:fixed;left:16px;right:16px;bottom:calc(92px + env(safe-area-inset-bottom));background:var(--ink);color:#fff;border-radius:10px;padding:13px 16px;z-index:30;max-width:668px;margin:auto}
 .seg{display:flex;background:var(--soft);border-radius:10px;padding:3px}
@@ -95,3 +95,7 @@ details{margin-top:14px;font-size:15px}summary{color:var(--green);font-weight:60
 .guide input{width:calc(100% - 32px);margin:12px 16px 0}
 .gm{display:flex;gap:8px;padding:10px 16px 0}.gm button{flex:1;font-size:16px;padding:0 4px;min-height:44px}.guide [hidden]{display:none}
 .gb{display:flex;gap:8px;padding:12px 16px 0}.gb button{flex:1;min-height:56px;font-size:17px;padding:0 6px}.gb .go{flex:1.25}
+.calls{display:flex;flex-direction:column;gap:8px}.calls button{justify-content:flex-start;gap:12px}.calls i{width:28px;height:28px;border-radius:50%;background:#fff;display:grid;place-items:center;font-style:normal;font-weight:700;flex:none}.calls [aria-pressed=true]{background:#dcefe3}.calls [aria-pressed=true] i{background:var(--green);color:#fff}
+.live .gv video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}.live .ask{margin:12px 16px 0;color:#fff;display:flex;align-items:center;gap:12px}.live .ask span{flex:1}.live .ask input{width:110px;margin:0;color:#12201a;background:#fff;text-align:center}
+.live .nums{padding:10px 16px 0}.live .tile{padding:8px;background:#18211d}.live .tile strong{font-size:27px}
+.live>p{min-height:66px}.live>p:has(+.gv){margin-bottom:6px}

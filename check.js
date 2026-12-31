@@ -11,6 +11,20 @@ async function times(v, ms, each) {
 }
 const gaps = t => t.slice(1).map((x, i) => x - t[i]).filter(x => x > 0.0005);
 
+/** Faster ways to read the pictures, needed for full swings, where the ball is gone in a few pictures. */
+async function fast(v, s) {
+  if (!s) return; show('Trying faster ways to read the pictures…'); const rate = (n, ms) => Math.round(n / ms * 1000);
+  // 1. Keep pictures on the graphics chip and read them only after the hit.
+  const ring = Array.from({ length: 24 }, () => { const c = document.createElement('canvas'); c.width = v.videoWidth; c.height = v.videoHeight; return c.getContext('2d'); }), work = []; let n = 0;
+  await times(v, 1500, () => { const a = performance.now(); ring[n++ % ring.length].drawImage(v, 0, 0); work.push(performance.now() - a); });
+  const a = performance.now(); for (const g of ring.slice(0, 10)) g.getImageData(0, 0, v.videoWidth, Math.round(v.videoHeight / 3)); say(`Fast reading 1, keep then read: ${rate(n, 1500)} a second, ${work.length ? middle(work).toFixed(1) : '?'} ms each. Reading 10 back took ${Math.round(performance.now() - a)} ms.`);
+  ring.forEach(g => { g.canvas.width = g.canvas.height = 0; });
+  // 2. Read the pictures directly in the background.
+  const track = s.getVideoTracks()[0].clone(), w = new Worker('fastread.js'), r = await new Promise(ok => { setTimeout(() => ok({ no: 'no answer' }), 5000); w.onerror = () => ok({ no: 'could not start' }); w.onmessage = e => ok(e.data); try { w.postMessage({ track, ms: 1500 }, [track]); } catch (e) { ok({ no: e.name }); } });
+  w.terminate(); try { track.stop(); } catch { /* moved to the worker */ }
+  say(`Fast reading 2, direct: ${r.no || (r.at.length > 2 ? `${Math.round((r.at.length - 1) / (r.at.at(-1) - r.at[0]))} a second, ${middle(r.work).toFixed(1)} ms each, ${r.kind}` : 'no pictures came')}.`);
+}
+
 $('#live').onclick = async () => {
   const b = $('#live'), v = $('#cam'); b.disabled = true; let s;
   try {
@@ -26,6 +40,7 @@ $('#live').onclick = async () => {
       const t = await times(v, 1200, () => { const a = performance.now(); g.drawImage(v, 0, 0, c.width, c.height); g.getImageData(0, 0, c.width, c.height); work.push(performance.now() - a); });
       say(`Asked for ${fps} at ${h}p: got ${v.videoWidth}×${v.videoHeight}, ${Math.round((last - first) / 1.5)} pictures a second (the camera reports ${Math.round(track.getSettings().frameRate || 0)}). The app could use ${Math.round(t.length / 1.2)} of them, ${work.length ? middle(work).toFixed(1) : '?'} ms each.`);
     }
+    await fast(v, s);
   } catch (e) { say(e.message); }
   s?.getTracks().forEach(t => t.stop()); v.srcObject = null; v.hidden = true; b.disabled = false; b.textContent = 'Start again'; show();
 };

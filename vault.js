@@ -19,7 +19,7 @@ const stamp = () => nice(new Date(Date.now() - new Date().getTimezoneOffset() * 
 /** A file name that no other record uses. Once given, a record keeps its name so a later save replaces the same note. */
 export function nameFor(rec, type, taken) {
   if (rec.vaultName) return rec.vaultName;
-  const what = type === 'session' ? 'Golf Session' : type === 'round' ? `Golf Round${rec.course ? ` (${safe(rec.course)})` : ''}` : `Golf ${rec.type === 'shot' ? 'Shot' : 'Swing'} (${safe(rec.club)})`;
+  const what = type === 'session' ? 'Golf Session' : type === 'putts' ? 'Golf Putting' : type === 'round' ? `Golf Round${rec.course ? ` (${safe(rec.course)})` : ''}` : `Golf ${rec.type === 'shot' ? 'Shot' : 'Swing'} (${safe(rec.club)})`;
   const base = `${what}_${short(rec.date)}`;
   let n = base, i = 2;
   while (taken.has(n.toLowerCase())) n = `${base} ${i++}`;
@@ -59,4 +59,9 @@ export function videoNote(v, videoFile, res) {
   if (v.note) o += `\n## Notes\n${v.note}\n`;
   if (Object.keys(m).length) o += `\n## Key positions\n${table(['Position', 'Time in video (s)'], ['address', 'top', 'impact', 'finish'].filter(k => m[k] != null).map(k => [k[0].toUpperCase() + k.slice(1), m[k].toFixed(2)]))}`;
   return o + `\n## Video\n![[${videoFile}]]\n` + foot;
+}
+
+export function puttNote(d) {
+  return yaml({ title: `Golf Putting ${nice(d.date)}`, type: 'golf-putting', date: d.date, putts: d.putts.length, tags: '[golf, putting]' })
+    + `\n# Golf Putting ${nice(d.date)}\n\nMeasured live with the phone camera, so treat the numbers as estimates. Saved from Golf Kit on ${stamp()}.\n\n${table(['Putt', 'Target (m)', 'Speed (m/s)', 'Roll (m)', 'Start line (°, minus = left)', 'Past target (cm)'], d.putts.map((p, i) => [i + 1, p.target, p.speed.toFixed(2), p.roll == null ? '' : `${p.seen ? '' : 'about '}${p.roll.toFixed(2)}`, p.line.toFixed(1), p.past == null ? '' : Math.round(p.past * 100)]))}${foot}`;
 }
