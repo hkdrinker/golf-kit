@@ -881,6 +881,7 @@ async function settingsScreen(_, alive) {
   <h2>Vault</h2><p class="mute">Send your notes and videos to your Obsidian vault, only when you choose.</p><a class="btn go" href="#vault" style="text-decoration:none">Save to vault</a>
   <h2>Backup</h2><p class="mute">Saves sessions, rounds, notes and drawings to one file. Videos are not included: share those one at a time from their own page.</p><div class="row"><button class="go" id="bk">Save backup</button><label class="btn">Restore backup<input type="file" id="rs" accept="application/json,.json"></label></div>
   <h2>Targets</h2><form id="t" class="stack">${TARGETS.map(([k, n]) => `<label>${n}<input name="${k}" value="${S.targets[k]}" inputmode="text"></label>`).join('')}<div class="row"><button class="go">Save targets</button></div></form>
+  <h2>Camera check</h2><p class="mute">Measures how fast this phone can film inside the app. Needed for the launch monitor.</p><a class="btn go" href="check.html" style="text-decoration:none">Check the camera</a>
   <h2>Version</h2><p>Golf Kit version ${APP}. With internet on, the app updates itself when you open it.</p>
   <h2>Privacy</h2><p>Your videos and shot data stay on this phone. They leave it only when you tap Share or Save to vault yourself.</p>`;
   if ($('#pose')) $('#pose').onclick = async e => { e.target.disabled = true; e.target.textContent = 'Downloading…'; try { await getPose(); } catch { toast('The download did not finish. Check your internet and try again.'); } if (alive()) route(); };

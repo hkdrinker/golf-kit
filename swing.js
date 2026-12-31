@@ -3,7 +3,7 @@ import { kind } from './coach.js';
 
 export const PHASES = [['address', 'Address'], ['top', 'Top'], ['impact', 'Impact'], ['finish', 'Finish']];
 /** The version of the app, the same number as VERSION in sw.js, and the last version that changed how a swing is analysed. Results from before that are out of date. */
-export const APP = 16, ANALYSIS = 11;
+export const APP = 17, ANALYSIS = 11;
 export const ANGLES = {
   'Down the line': { name: 'Behind the ball', how: 'Phone behind the ball, looking at the target. Measures posture, hips, back knee and head movement.' },
   'Face-on': { name: 'Facing the ball', how: 'Phone in front of you, looking at your chest. Measures side-to-side movement of hips and head, body tilt and left arm.' },

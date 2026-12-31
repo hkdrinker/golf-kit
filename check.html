@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Golf Kit camera check</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="robots" content="noindex">
+<link rel="icon" href="icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header id="top"><h1>Camera check</h1></header>
+<main>
+<p>This shows how fast Golf Kit can film on this phone. Nothing is saved or sent.</p>
+<h2>1. Live camera</h2>
+<p>Point the back camera at a bright place. Tap Start, then allow the camera. It takes about 15 seconds.</p>
+<button class="go" id="live">Start</button>
+<video id="cam" muted playsinline hidden style="width:100%;margin-top:12px;border-radius:10px;background:#000"></video>
+<h2>2. A Slo-mo video</h2>
+<p>Pick any Slo-mo video from your Photo Library. A short one is fine.</p>
+<label class="btn go" for="file">Choose video</label><input type="file" id="file" accept="video/*" style="position:absolute;opacity:0;width:1px;height:1px">
+<h2>Result</h2>
+<div id="out" role="status"><p class="mute">Nothing measured yet.</p></div>
+<div class="row"><button id="copy" disabled>Copy result</button><a class="btn" href="./">Open Golf Kit</a></div>
+</main>
+<script type="module" src="check.js"></script>
+</body>
+</html>
